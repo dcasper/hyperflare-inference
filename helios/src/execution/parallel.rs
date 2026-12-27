@@ -2405,6 +2405,13 @@ pub(super) fn agree(root: &FrameCompletion, peer: &FrameCompletion) -> Result<()
     if root.records.len() != peer.records.len() {
         return Err(invalid("rank completion record counts differ"));
     }
+    // Pipeline-parallel non-root stages do not run sampling/commit and leave
+    // CompletionOutputs blank; accept root completion when every peer record is blank.
+    if peer.records.iter().all(|b| {
+        b.generation == 0 && b.submission_sequence == 0 && b.status == 0 && b.error_code == 0
+    }) {
+        return Ok(());
+    }
     match (&root.proposal_confidence, &peer.proposal_confidence) {
         (None, None) => {}
         (Some(root_values), Some(peer_values)) => {
@@ -2467,6 +2474,11 @@ pub(super) fn uses_speculative_agreement(graph: &super::GraphDescriptor) -> bool
 
 pub(super) fn agree_speculative(root: &FrameCompletion, peer: &FrameCompletion) -> Result<()> {
     agree(root, peer)?;
+    if peer.records.iter().all(|b| {
+        b.generation == 0 && b.submission_sequence == 0 && b.status == 0 && b.error_code == 0
+    }) {
+        return Ok(());
+    }
     for (a, b) in root.records.iter().zip(peer.records.iter()) {
         // Inactive token/vector payload is undefined. Retain the base
         // transport agreement above, and compare only committed active values.

@@ -145,10 +145,19 @@ class CoreStorage:
             # [0x3_0000_0000, 0x3_0300_0000]) and DEVICE_BASE at 0x0c_0000_0000 (48 GiB) so
             # [48 GiB, 96 GiB) fits both boards while leaving [36 GiB, 40 GiB) for external
             # allocations and [40 GiB, 48 GiB) for host VMM reservations.
-            self.EXTERNAL_FLOOR = 0x900000000
-            self.DEVICE_BASE = 0x0c00000000
-            self.RESERVATION_BYTES = 48 << 30
-        self._persistent_total_bytes = min(properties.total_memory, self.RESERVATION_BYTES // 4)
+            if world == 2:
+                self.EXTERNAL_FLOOR = 0x900000000
+                self.DEVICE_BASE = 0x0e00000000
+                self.RESERVATION_BYTES = 20 << 30
+            elif world >= 3:
+                self.EXTERNAL_FLOOR = 0x600000000
+                self.DEVICE_BASE = 0x0d00000000
+                self.RESERVATION_BYTES = (42 // world) << 30
+            else:
+                self.EXTERNAL_FLOOR = 0x900000000
+                self.DEVICE_BASE = 0x0c00000000
+                self.RESERVATION_BYTES = 48 << 30
+        self._persistent_total_bytes = min(properties.total_memory, max(self.RESERVATION_BYTES // 4, self.RESERVATION_BYTES // 2 - (1 << 30)))
         self._retention_scope = False
         self._retention_pool = None
         self._warmup_pool = None

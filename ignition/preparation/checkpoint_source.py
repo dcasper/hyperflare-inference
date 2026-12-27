@@ -431,6 +431,8 @@ class RootSource:
                     header = 8 + int.from_bytes(prefix, "little")
                     if len(prefix) != 8 or not 8 < header <= min(size, (100 << 20) + 8):
                         raise ValueError(f"invalid safetensors source header: {name}")
+                elif name.endswith((".gguf", ".gguf_file")):
+                    header = min(size, 4096)
                 held.header_bytes = header
                 extent = size if header is None else header
                 metadata_bytes += extent

@@ -676,9 +676,102 @@ fn interface_prefix(device: &str, address: Ipv4Addr) -> Option<u8> {
     }
 }
 
-/// Discover this host's RoCE devices within `selection`.
+/// Return the first IPv4 address and prefix length configured on network interface `device`,
+/// or, when `device` is empty or `"auto"`, the first non-loopback UP IPv4 interface.
+#[cfg(target_os = "linux")]
+pub(crate) fn interface_ipv4(device: &str) -> Option<(Ipv4Addr, u8)> {
+    unsafe {
+        let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut list) != 0 {
+            return None;
+        }
+        let auto = device.is_empty() || device == "auto";
+        let mut found = None;
+        let mut entry = list;
+        while !entry.is_null() {
+            let item = &*entry;
+            entry = item.ifa_next;
+            if item.ifa_addr.is_null()
+                || item.ifa_netmask.is_null()
+                || (*item.ifa_addr).sa_family as i32 != libc::AF_INET
+            {
+                continue;
+            }
+            let name = std::ffi::CStr::from_ptr(item.ifa_name).to_str().ok();
+            let held = &*(item.ifa_addr as *const libc::sockaddr_in);
+            let ip = Ipv4Addr::from(u32::from_be(held.sin_addr.s_addr));
+            if auto {
+                if ip.is_loopback() || (item.ifa_flags & (libc::IFF_UP as u32)) == 0 {
+                    continue;
+                }
+            } else if name != Some(device) {
+                continue;
+            }
+            let mask = &*(item.ifa_netmask as *const libc::sockaddr_in);
+            let prefix = u32::from_be(mask.sin_addr.s_addr).count_ones() as u8;
+            found = Some((ip, prefix));
+            break;
+        }
+        libc::freeifaddrs(list);
+        found
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn discover_tcp_endpoints(devices: &[String]) -> Result<Fabric> {
+    let targets: Vec<String> = if !devices.is_empty() {
+        devices.to_vec()
+    } else if let Ok(iface) = std::env::var("FLARE_TCP_IFACE") {
+        if iface.is_empty() {
+            vec!["tcp:auto".to_owned()]
+        } else if iface.starts_with("tcp:") {
+            vec![iface]
+        } else {
+            vec![format!("tcp:{iface}")]
+        }
+    } else {
+        vec!["tcp:auto".to_owned()]
+    };
+    let mut endpoints = Vec::with_capacity(targets.len());
+    let mut gid_indices = Vec::with_capacity(targets.len());
+    for spec in &targets {
+        let raw = spec.strip_prefix("tcp:").unwrap_or(spec.as_str());
+        let (ip, prefix) = if let Ok(addr) = raw.parse::<Ipv4Addr>() {
+            (addr, 24u8)
+        } else {
+            interface_ipv4(raw).ok_or_else(|| {
+                failure(format!(
+                    "TCP transport could not resolve an IPv4 address for {spec:?}"
+                ))
+            })?
+        };
+        endpoints.push(Endpoint {
+            name: format!("tcp:{ip}"),
+            ipv4: Some((ip, prefix)),
+            link: None,
+            mac: None,
+            neighbors: Vec::new(),
+            port: None,
+        });
+        gid_indices.push(0);
+    }
+    Ok(Fabric {
+        gid_indices,
+        traffic_class: 0,
+        endpoints,
+    })
+}
+
+/// Discover this host's RoCE (or TCP when configured) devices within `selection`.
 #[cfg(target_os = "linux")]
 pub fn discover(selection: &Selection) -> Result<Fabric> {
+    let want_tcp = (!selection.devices.is_empty()
+        && selection.devices.iter().all(|d| d.starts_with("tcp:")))
+        || std::env::var("FLARE_TCP_TRANSPORT").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        || std::env::var("FLARE_TCP_IFACE").is_ok_and(|v| !v.is_empty());
+    if want_tcp {
+        return discover_tcp_endpoints(&selection.devices);
+    }
     discover_in(
         Path::new("/sys/class/infiniband"),
         selection,

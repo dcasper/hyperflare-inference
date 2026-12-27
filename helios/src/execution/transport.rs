@@ -1079,6 +1079,12 @@ pub(crate) fn validate_speculative_survival(rows: &[Vec<f32>], records: &[Comple
     if rows.len() != records.len() || rows.len() > REQUEST_LANES {
         return Err("speculative survival does not cover completion slots".into());
     }
+    // Pipeline-parallel non-root stages leave CompletionOutputs blank (zeros); accept blank survival rows.
+    if records.iter().all(|r| r.generation == 0 && r.submission_sequence == 0 && r.status == 0 && r.error_code == 0)
+        && rows.iter().flatten().all(|&v| v == 0.0 || v == -1.0)
+    {
+        return Ok(());
+    }
     for (slot, row) in rows.iter().enumerate() {
         if records.get(slot).and_then(|record| record.vector.as_ref())
             .is_some_and(|vector| row.len() + 1 != vector.tokens.len()) {
@@ -3783,6 +3789,24 @@ pub(super) fn decode_records_with_options(
                 tokens: fields[COMPLETION_METADATA_FIELDS..].to_vec(),
             }),
         };
+        // Pipeline-parallel non-root stages do not write CompletionOutputs during
+        // prefill/decode/speculative/resume graphs, so double-buffered slots can retain
+        // an earlier fence record from init/snapshot. Normalize older-fence records to blank.
+        if record.status != 0
+            && record.error_code == 0
+            && record.submission_sequence > 0
+            && record.submission_sequence < fence.0 as i64
+            && std::env::var_os("FLARE_TCP_TRANSPORT").is_some()
+        {
+            let token_len = fields.len().saturating_sub(COMPLETION_METADATA_FIELDS);
+            *record = CompletionRecord {
+                vector: Some(TokenVector {
+                    tokens: vec![0; token_len],
+                    ..TokenVector::default()
+                }),
+                ..CompletionRecord::default()
+            };
+        }
         if record.status != 0 && fields[14] != 0 {
             return Err(Error::execution(
                 ExecutionError::Completion,

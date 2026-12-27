@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use super::roce_fabric::{Shape, Topology};
 use super::roce_proxy::{
-    LiveVerbs, ROCE_ABI_VERSION, ROCE_BLOB_BYTES, ROCE_DEFAULT_LANES, RoceProxy, RoceSeqAbi,
-    ensure_libibverbs, roce_layout_for_abi,
+    ROCE_ABI_VERSION, ROCE_BLOB_BYTES, ROCE_DEFAULT_LANES, RoceProxy, RoceSeqAbi,
+    TransportVerbs, ensure_libibverbs, is_tcp_device_name, roce_layout_for_abi,
 };
 use crate::runtime_core::RoceSpec;
 use crate::{ExecutionError, Failure, Result};
@@ -93,7 +93,7 @@ fn routes_for_proxy(topology: &Topology, rank: usize, core_rails: usize) -> Resu
 /// One rank's connected transport. Dropping it stops the proxy and releases the HCAs; the region
 /// itself belongs to the core.
 pub struct RoceTransport {
-    proxy: RoceProxy<LiveVerbs>,
+    proxy: RoceProxy<TransportVerbs>,
     spec: RoceSpec,
     seq_abi: RoceSeqAbi,
     topology: Topology,
@@ -232,16 +232,21 @@ impl RoceTransport {
         if spec.region_address % u64::from(seq_abi.flag_bytes()) != 0 {
             return Err(failure("RoCE transport region address is misaligned"));
         }
-        if let Err(text) = ensure_libibverbs() {
-            return Err(failure(format!("RoCE transport setup failed: {text}")));
+        let hca_names: Vec<&str> = topology.hcas.iter().map(|s| s.as_str()).collect();
+        let is_tcp = !hca_names.is_empty() && hca_names.iter().all(|n| is_tcp_device_name(n));
+        if !is_tcp {
+            if let Err(text) = ensure_libibverbs() {
+                return Err(failure(format!("RoCE transport setup failed: {text}")));
+            }
         }
         let region = spec.region_address as *mut u8;
         // Flags and the control record must start at zero: every rank begins again at sequence 1.
         unsafe { std::ptr::write_bytes(region, 0, spec.region_bytes as usize) };
-        let hca_names: Vec<&str> = topology.hcas.iter().map(|s| s.as_str()).collect();
         let gid_indices: Vec<i32> = topology.gid_indices.iter().map(|&g| g as i32).collect();
+        let backend = TransportVerbs::for_devices(&hca_names);
         let proxy = unsafe {
-            RoceProxy::create_with_gids_and_abi(
+            RoceProxy::create_with_backend_and_abi(
+                backend,
                 seq_abi,
                 spec.world,
                 spec.rank,

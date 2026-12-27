@@ -1426,7 +1426,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
         Ok(())
     }
 
-    fn post_op(&mut self, seq: u64, nbytes: u32) -> Result<(), ()> {
+    fn post_op(&mut self, seq: u64, nbytes: u32, dst_mask: u32) -> Result<(), ()> {
         if nbytes == 0 || nbytes % 16 != 0 || (nbytes as u64) > self.slot_bytes {
             self.status.set_error(format!(
                 "RoCE payload size must be a positive multiple of 16 bytes within the slot, got {nbytes}"
@@ -1461,12 +1461,13 @@ impl<B: VerbsBackend> ProxyCore<B> {
                 if pace_hairpin && self.hairpin_peer[p] != want_paced {
                     continue;
                 }
-                if want_paced {
+                let packs = if (dst_mask & (1u32 << p)) != 0 { nbytes / 16 } else { 0 };
+                if want_paced && packs > 0 {
                     self.post_striped_paced(
                         p,
                         send,
                         remote_off,
-                        nbytes / 16,
+                        packs,
                         flag_off,
                         seq,
                         0,
@@ -1477,7 +1478,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
                         p,
                         send,
                         remote_off,
-                        nbytes / 16,
+                        packs,
                         flag_off,
                         seq,
                         0,
@@ -2303,7 +2304,9 @@ impl<B: VerbsBackend> ProxyCore<B> {
                 let nbytes = self.load_slot_nbytes(slot);
                 let kind = self.load_slot_kind(slot);
                 let res = if kind == KIND_ONESHOT {
-                    self.post_op(s, nbytes)
+                    self.post_op(s, nbytes, u32::MAX)
+                } else if (kind & 0x8000_0000) != 0 {
+                    self.post_op(s, nbytes, kind & 0xFFFF)
                 } else if kind == KIND_RING2_STEP1 {
                     self.post_ring2_step(s, nbytes, 0)
                 } else if kind == KIND_RING2_STEP2 {

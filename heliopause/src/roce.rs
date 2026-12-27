@@ -21,7 +21,7 @@ use helios_core::execution::roce_proxy::{
     ROCE_ABI_VERSION, ROCE_ABI_VERSION_V15, ROCE_BLOB_BYTES, RoceSeqAbi, roce_layout_for_abi,
 };
 #[cfg(target_os = "linux")]
-use helios_core::execution::roce_proxy::RoceProxy;
+use helios_core::execution::roce_proxy::{RoceProxy, TransportVerbs};
 
 fn parse_preparation_abi(abi: Option<u32>) -> Result<RoceSeqAbi, String> {
     match abi.unwrap_or(ROCE_ABI_VERSION) {
@@ -76,12 +76,12 @@ pub fn roce_layout(
 #[cfg(target_os = "linux")]
 #[pyclass(name = "RoceProxy")]
 pub struct PyRoceProxy {
-    inner: Mutex<Option<RoceProxy>>,
+    inner: Mutex<Option<RoceProxy<TransportVerbs>>>,
 }
 
 #[cfg(target_os = "linux")]
 impl PyRoceProxy {
-    fn with_proxy<R>(&self, f: impl FnOnce(&RoceProxy) -> PyResult<R>) -> PyResult<R> {
+    fn with_proxy<R>(&self, f: impl FnOnce(&RoceProxy<TransportVerbs>) -> PyResult<R>) -> PyResult<R> {
         let guard = self
             .inner
             .lock()
@@ -120,7 +120,8 @@ impl PyRoceProxy {
         let name_refs: Vec<&str> = hca_names.iter().map(|s| s.as_str()).collect();
         // SAFETY: Caller (`ignition.components.roce`) keeps the pinned region alive until `close()`.
         let proxy = unsafe {
-            RoceProxy::create_with_gids_and_abi(
+            RoceProxy::create_with_backend_and_abi(
+                TransportVerbs::for_devices(&name_refs),
                 seq_abi,
                 world,
                 rank,

@@ -135,14 +135,24 @@ def compile_cubin(
     if not source.is_file():
         raise FileNotFoundError(f"missing CUDA kernel source: {source}")
     source_bytes = source.read_bytes()
-    nvcc = _find_nvcc()
+    arch = _target_arch(capability)
+    try:
+        nvcc = _find_nvcc()
+    except RuntimeError:
+        if cache_dir is not None:
+            cand_dir = Path(cache_dir) / cache_name
+            if cand_dir.is_dir():
+                for match in sorted(cand_dir.glob(f"{source.stem}-{arch}-*.cubin")):
+                    if match.is_file() and match.read_bytes().startswith(b"\x7fELF"):
+                        _CACHE[cache_key] = match
+                        return match
+        raise
     version = subprocess.run(
         [nvcc, "--version"],
         check=True,
         capture_output=True,
         text=True,
     ).stdout
-    arch = _target_arch(capability)
     digest = hashlib.sha256(
         arch.encode() + b"\0" + version.encode() + b"\0" + source_bytes
     ).hexdigest()[:24]

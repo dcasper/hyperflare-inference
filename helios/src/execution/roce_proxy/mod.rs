@@ -11,6 +11,8 @@ pub mod abi;
 #[cfg(feature = "roce")]
 pub mod engine;
 #[cfg(feature = "roce")]
+pub mod tcp_verbs;
+#[cfg(feature = "roce")]
 pub mod verbs;
 
 #[cfg(all(test, feature = "roce"))]
@@ -23,5 +25,7 @@ pub use abi::{
 };
 #[cfg(feature = "roce")]
 pub use engine::RoceProxy;
+#[cfg(feature = "roce")]
+pub use tcp_verbs::{TcpVerbs, TransportVerbs, is_tcp_device_name};
 #[cfg(feature = "roce")]
 pub use verbs::{LiveVerbs, VerbsBackend, ensure_libibverbs};

@@ -751,25 +751,45 @@ fn grammar_masks_packet_bytes(index_bytes: usize, masks_bytes: usize) -> Option<
 }
 
 /// Logical I/O schema only; CUDA addresses and handles never cross processes.
+fn is_rank_local_cache_buffer(name: &str) -> bool {
+    name.starts_with("cache.")
+}
+
 pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
     let mut bytes = Vec::new();
+    let shared_buffers = manifest
+        .buffers
+        .iter()
+        .filter(|b| !is_rank_local_cache_buffer(&b.name))
+        .count();
     for value in [
         17,
         manifest.completion_token_capacity,
         manifest.max_active,
         manifest.input_frame_bytes,
-        manifest.buffers.len(),
+        shared_buffers,
         manifest.graphs.len(),
     ] {
         number(&mut bytes, value);
     }
-    for buffer in &manifest.buffers {
+    for buffer in manifest
+        .buffers
+        .iter()
+        .filter(|b| !is_rank_local_cache_buffer(&b.name))
+    {
         string(&mut bytes, &buffer.name);
         string(&mut bytes, &format!("{:?}", buffer.dtype));
-        number(&mut bytes, buffer.nbytes);
-        number(&mut bytes, buffer.shape.len());
-        for value in buffer.shape.iter().chain(&buffer.strides) {
-            number(&mut bytes, *value);
+        if buffer.name == "state_pool" && buffer.shape.len() == 2 {
+            // Pipeline-parallel ranks own distinct layer subsets (different row_bytes / shape[1])
+            // while sharing identical slot/row capacity (shape[0]).
+            number(&mut bytes, buffer.shape.len());
+            number(&mut bytes, buffer.shape[0]);
+        } else {
+            number(&mut bytes, buffer.nbytes);
+            number(&mut bytes, buffer.shape.len());
+            for value in buffer.shape.iter().chain(&buffer.strides) {
+                number(&mut bytes, *value);
+            }
         }
     }
     for graph in &manifest.graphs {
@@ -846,10 +866,6 @@ pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
             number(&mut bytes, value as usize);
         }
         number(&mut bytes, cache.snapshot_pages.len());
-        for range in &cache.snapshot_pages {
-            number(&mut bytes, range.start as usize);
-            number(&mut bytes, range.end as usize);
-        }
     }
     bytes
 }
@@ -896,12 +912,14 @@ pub(super) fn prepare_with_grammar_into(
         Ok(())
     };
     for upload in uploads {
-        let index = manifest
+        let (index, buf_desc) = manifest
             .buffers
             .iter()
-            .position(|buffer| buffer.name == upload.buffer)
+            .filter(|buffer| !is_rank_local_cache_buffer(&buffer.name))
+            .enumerate()
+            .find(|(_, buffer)| buffer.name == upload.buffer)
             .ok_or_else(|| invalid("rank upload buffer is absent"))?;
-        let alignment = manifest.buffers[index].dtype.size();
+        let alignment = buf_desc.dtype.size();
         let mut offset = upload.offset;
         let mut bytes = upload.bytes;
         while !bytes.is_empty() {
@@ -1066,9 +1084,12 @@ pub(super) fn uploads(
     }
     let mut uploads = Vec::with_capacity(count);
     for _ in 0..count {
+        let target_idx = data.number()?;
         let buffer = manifest
             .buffers
-            .get(data.number()?)
+            .iter()
+            .filter(|b| !is_rank_local_cache_buffer(&b.name))
+            .nth(target_idx)
             .ok_or_else(|| invalid("rank upload buffer index out of range"))?;
         let offset = data.number()?;
         let count = data.number()?;

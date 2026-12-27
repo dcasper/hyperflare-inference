@@ -5174,12 +5174,18 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
     let gpus = member.gpus.clone();
     if !gpus.is_empty() {
         let present = (agent.gpus)()?;
+        let mut cuda_visible = Vec::with_capacity(gpus.len());
         for uuid in &gpus {
-            if !present.iter().any(|g| &g.uuid == uuid) {
+            let Some(gpu) = present.iter().find(|g| &g.uuid == uuid) else {
                 return Err(format!("this node has no GPU {uuid}").into());
+            };
+            if uuid.starts_with("GPU-") {
+                cuda_visible.push(uuid.clone());
+            } else {
+                cuda_visible.push(gpu.index.to_string());
             }
         }
-        command.env("CUDA_VISIBLE_DEVICES", gpu::visible_devices(&gpus));
+        command.env("CUDA_VISIBLE_DEVICES", gpu::visible_devices(&cuda_visible));
         command.arg("--gpus").arg(
             (0..gpus.len())
                 .map(|i| i.to_string())
