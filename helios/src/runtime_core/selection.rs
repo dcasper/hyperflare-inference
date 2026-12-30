@@ -302,9 +302,11 @@ impl LoadOptions {
             else if let Some(width) = captured_fixed { Some(width) }
             else { Some(eligible_widths.iter().copied().filter(|width| *width > 1).max()
                 .ok_or_else(|| invalid("no captured speculative width fits the requested draft depth"))?) };
-        let enabled = drafts > 0 && fixed != Some(1) && !widths.is_empty();
+        let is_pipespec = execution.buffers.iter().any(|b| b.name == "pipe_ctrl");
+        let enabled = (drafts > 0 && fixed != Some(1) && !widths.is_empty())
+            || (is_pipespec && !widths.is_empty());
         let fixed = enabled.then_some(fixed).flatten();
-        if enabled && (eligible_widths.iter().all(|width| *width == 1)
+        if enabled && ((!is_pipespec && eligible_widths.iter().all(|width| *width == 1))
             || fixed.is_some_and(|width| !eligible_widths.contains(&width))) {
             return Err(invalid("no captured speculative width fits the requested draft depth and fixed width"));
         }
@@ -605,7 +607,8 @@ impl LoadOptions {
                         }
                     }
                 }
-                if enabled {
+                let is_pipespec = execution.buffers.iter().any(|b| b.name == "pipe_ctrl");
+                if enabled && !is_pipespec {
                     let speculative_batches: BTreeSet<u64> = lifecycle_batches
                         .iter()
                         .copied()

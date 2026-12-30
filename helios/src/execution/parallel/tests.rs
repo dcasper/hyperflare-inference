@@ -1473,6 +1473,7 @@ mod coordinator_tests {
             poison: None,
             shutdown: None,
             timeout: Duration::from_secs(5),
+            pipespec: None,
         }
     }
 

@@ -14,6 +14,7 @@ pub(crate) use manifest::{
     checked_output_readback_bytes, valid_encode_geometry, valid_packed_prefill_geometry,
 };
 mod parallel;
+mod pipespec;
 mod rank_stream;
 mod ranks;
 mod readiness;

@@ -1532,6 +1532,7 @@ pub struct GraphExecutor {
     startup_next: usize,
     startup_ready: bool,
     next_sequence: u64,
+    pipespec_fill_seq: u64,
     completed: Fence,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     graph_duration_ns: Vec<u64>,
@@ -1835,6 +1836,7 @@ impl GraphExecutor {
             startup_next: 0,
             startup_ready: false,
             next_sequence: 1,
+            pipespec_fill_seq: 1,
             completed: Fence(0),
             graph_duration_ns,
             last_completion_at: None,
@@ -2508,6 +2510,132 @@ impl GraphExecutor {
             requires_empty_queue,
             blocks_following,
         )
+    }
+
+    pub(crate) fn write_pipe_ctrl(&self, ctrl: &[i64; 16]) -> Result<()> {
+        let buf = self.manifest.buffer("pipe_ctrl")?;
+        if buf.nbytes < 16 * std::mem::size_of::<i64>() {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "pipe_ctrl buffer too small",
+            ));
+        }
+        // SAFETY: `pipe_ctrl` is a MappedHost buffer retained for the executor's lifetime.
+        unsafe {
+            std::ptr::copy_nonoverlapping(ctrl.as_ptr(), buf.address as *mut i64, 16);
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    pub(crate) fn read_pipe_outcome(&self) -> Result<[i64; 4]> {
+        let buf = self.manifest.buffer("pipe_outcome")?;
+        if buf.nbytes < 4 * std::mem::size_of::<i64>() {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "pipe_outcome buffer too small",
+            ));
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        let mut out = [0i64; 4];
+        // SAFETY: `pipe_outcome` is a MappedHost buffer written by the completed GPU frame.
+        unsafe {
+            std::ptr::copy_nonoverlapping(buf.address as *const i64, out.as_mut_ptr(), 4);
+        }
+        Ok(out)
+    }
+
+    /// Execute a batch of synchronous PipeSpec fill ticks back-to-back without inter-tick host barriers.
+    pub(crate) fn run_pipespec_fill_batch(
+        &mut self,
+        graph_index: usize,
+        ctrls: &[[i64; 16]],
+        uploads: &[Upload<'_>],
+    ) -> Result<()> {
+        if ctrls.is_empty() {
+            return Ok(());
+        }
+        if let Some(error) = &self.poison {
+            return Err(ExecutionError::Poisoned(Failure::caused_by(
+                format!("executor failed: {error}"),
+                error.clone(),
+            ))
+            .into());
+        }
+        if !self.startup_ready {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "startup tuning has not completed",
+            ));
+        }
+        let ctrl_buf = self.manifest.buffer("pipe_ctrl")?;
+        if ctrl_buf.nbytes < 16 * std::mem::size_of::<i64>() {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "pipe_ctrl buffer too small",
+            ));
+        }
+        let ctrl_addr = ctrl_buf.address as *mut i64;
+        let resources = self
+            .resources
+            .as_mut()
+            .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
+        if resources.frames.iter().any(|frame| frame.pending.is_some()) {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "pipespec fill tick requires an idle queue",
+            ));
+        }
+        let graph = &self.manifest.graphs[graph_index];
+        let resolved = validate_uploads(
+            &self.manifest,
+            graph_index,
+            uploads,
+            &mut self.resolved_uploads,
+        )?;
+        let consumes_engram = crate::engram::consumes(graph.kind);
+        for ctrl in ctrls {
+            // SAFETY: `pipe_ctrl` is a MappedHost buffer; queue is drained before each tick.
+            unsafe {
+                std::ptr::copy_nonoverlapping(ctrl.as_ptr(), ctrl_addr, 16);
+            }
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            let fill_seq = (1u64 << 62) | self.pipespec_fill_seq;
+            self.pipespec_fill_seq = self.pipespec_fill_seq.wrapping_add(1) & ((1u64 << 60) - 1);
+            if self.pipespec_fill_seq == 0 {
+                self.pipespec_fill_seq = 1;
+            }
+            if consumes_engram {
+                if let Some(engram) = &resources.engram {
+                    engram.validate(fill_seq, graph.packed_tokens(), uploads)?;
+                }
+            }
+            let frame = &mut resources.frames[0];
+            resolved.stage(frame.input.bytes_mut(), 0, fill_seq as i64);
+            resources.input_copies.submit(
+                frame.input.address(),
+                resolved.copies(),
+                |dst, src, sizes| {
+                    // SAFETY: Destinations are disjoint and retained until `frame.produced` completes.
+                    unsafe { resources.model.copy_batch(dst, src, sizes) }
+                },
+            )?;
+            resources.model.record(&frame.started)?;
+            if consumes_engram {
+                if let Some(engram) = &resources.engram {
+                    engram.enqueue(fill_seq, graph.packed_tokens(), uploads, &frame.started, None)?;
+                }
+            }
+            resources.model.launch(graph.handle)?;
+            resources.model.record(&frame.produced)?;
+            frame.produced.synchronize()?;
+            if consumes_engram {
+                if let Some(engram) = &resources.engram {
+                    engram.finish_ephemeral(fill_seq)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Submit a graph separating whether it requires an empty queue ahead of it from

@@ -36,6 +36,7 @@ use super::{
     },
 };
 use crate::{AdmissionError, Error, Result, Shutdown, cache::Fence, offload::OffloadPriority};
+use super::pipespec::PipeSpecController;
 use wire::*;
 
 fn encode_recoverable_error(err: &Error) -> Vec<u8> {
@@ -382,6 +383,15 @@ trait ParallelRankEngine {
             "executor does not support replicated grammar masks",
         ))
     }
+    fn write_pipe_ctrl(&self, _ctrl: &[i64; 16]) -> Result<()> {
+        Ok(())
+    }
+    fn read_pipe_outcome(&self) -> Result<[i64; 4]> {
+        Ok([0; 4])
+    }
+    fn run_pipespec_fill_batch(&mut self, _graph: usize, _ctrls: &[[i64; 16]], _uploads: &[Upload<'_>]) -> Result<()> {
+        Ok(())
+    }
     fn close(&mut self) -> Shutdown;
     fn abandon(&mut self, error: Error) -> Shutdown;
 }
@@ -504,6 +514,15 @@ impl ParallelRankEngine for GraphExecutor {
             compact_masks,
         )
     }
+    fn write_pipe_ctrl(&self, ctrl: &[i64; 16]) -> Result<()> {
+        GraphExecutor::write_pipe_ctrl(self, ctrl)
+    }
+    fn read_pipe_outcome(&self) -> Result<[i64; 4]> {
+        GraphExecutor::read_pipe_outcome(self)
+    }
+    fn run_pipespec_fill_batch(&mut self, graph: usize, ctrls: &[[i64; 16]], uploads: &[Upload<'_>]) -> Result<()> {
+        GraphExecutor::run_pipespec_fill_batch(self, graph, ctrls, uploads)
+    }
     fn close(&mut self) -> Shutdown {
         GraphExecutor::close(self)
     }
@@ -524,6 +543,7 @@ struct ParallelCoordinator<E: ParallelRankEngine> {
     local: E,
     peers: Vec<Peer>,
     pending: VecDeque<Pending>,
+    pipespec: Option<PipeSpecController>,
     migration: Option<InFlightParallelMigration>,
     prepare_buf: Vec<u8>,
     grammar_buf: Vec<u8>,
@@ -688,10 +708,15 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 .set_replication_sink(tx, Arc::clone(&grammar_ready_count));
             rx
         });
+        let pipespec = PipeSpecController::detect(local.manifest(), world);
+        if pipespec.is_some() {
+            eprintln!("flare pipespec: enabled continuous w=1 pipeline speculation across {world} ranks");
+        }
         Ok(Self {
             local,
             peers,
             pending: VecDeque::with_capacity(2),
+            pipespec,
             migration: None,
             prepare_buf: Vec::new(),
             grammar_buf: Vec::new(),
@@ -1018,6 +1043,14 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> bool {
+        if self
+            .pipespec
+            .as_ref()
+            .is_some_and(|pipe| pipe.is_pipespec_graph(graph))
+            && !self.pending.is_empty()
+        {
+            return false;
+        }
         self.poison.is_none()
             && self.shutdown.is_none()
             && !(self.reset_pending && (!self.pending.is_empty() || self.migration.is_some()))
@@ -1080,8 +1113,15 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 "graph index out of range",
             ));
         };
-        let (requires_empty_queue, blocks_following) =
-            protocol::effective_step_barriers(descriptor, requires_empty_queue, blocks_following);
+        let is_pipespec = self
+            .pipespec
+            .as_ref()
+            .is_some_and(|pipe| pipe.is_pipespec_graph(graph));
+        let (requires_empty_queue, blocks_following) = if is_pipespec {
+            (true, true)
+        } else {
+            protocol::effective_step_barriers(descriptor, requires_empty_queue, blocks_following)
+        };
         let graph_grammar_delivery = descriptor.grammar_delivery;
         let graph_sampling_rows = descriptor.sampling_rows();
         if !self.can_submit_step(graph, requires_empty_queue, blocks_following) {
@@ -1093,6 +1133,9 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             if self.migration.is_some() {
                 self.reset_pending = true;
                 return Ok(None);
+            }
+            if let Some(pipe) = &mut self.pipespec {
+                pipe.reset();
             }
             self.rollover_collectives()?;
         }
@@ -1120,6 +1163,37 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         } else {
             0
         };
+        if let Some(pipe) = &mut self.pipespec {
+            pipe.observe_uploads(uploads);
+            if !is_pipespec {
+                pipe.reset();
+            } else {
+                let (fill_ticks, commit_ctrls) = pipe.plan_round(uploads, self.local.manifest());
+                if !fill_ticks.is_empty() {
+                    for (peer_idx, peer) in self.peers.iter_mut().enumerate() {
+                        let peer_ctrls: Vec<[i64; 16]> = fill_ticks
+                            .iter()
+                            .map(|t| t[peer_idx + 1])
+                            .collect();
+                        let pkt = encode_pipe_fill(
+                            self.local.manifest(),
+                            graph,
+                            &peer_ctrls,
+                            uploads,
+                        )?;
+                        peer.channel.send(PIPESPEC_FILL, &pkt)?;
+                    }
+                    let r0_ctrls: Vec<[i64; 16]> = fill_ticks.iter().map(|t| t[0]).collect();
+                    self.local.run_pipespec_fill_batch(graph, &r0_ctrls, uploads)?;
+                    self.watchdog_state.record_progress();
+                }
+                self.local.write_pipe_ctrl(&commit_ctrls[0])?;
+                for (peer_idx, peer) in self.peers.iter_mut().enumerate() {
+                    let ctrl_bytes = encode_pipe_ctrl(&commit_ctrls[peer_idx + 1]);
+                    peer.channel.send(PIPESPEC_CTRL, &ctrl_bytes)?;
+                }
+            }
+        }
         let queued = !self.pending.is_empty();
         self.pending.push_back(Pending {
             fence,
@@ -1342,6 +1416,14 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         let outcome = match self.poll_ranks(allow_rollover) {
             Ok(None) => Ok(None),
             Ok(Some(completion)) => {
+                if let Some(pipe) = &mut self.pipespec {
+                    let outcome = if pipe.is_pipespec_graph(completion.graph_index) {
+                        Some(self.local.read_pipe_outcome()?)
+                    } else {
+                        None
+                    };
+                    pipe.on_completion(&completion, outcome);
+                }
                 self.watchdog_state.record_progress();
                 Ok(Some(completion))
             }
@@ -2817,6 +2899,27 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                         return Err(invalid("unexpected rank release payload"));
                     }
                     return Ok(());
+                }
+                PIPESPEC_CTRL => {
+                    let ctrl = decode_pipe_ctrl(&bytes)?;
+                    executor.write_pipe_ctrl(&ctrl)?;
+                    watchdog_state.record_progress();
+                }
+                PIPESPEC_FILL => {
+                    if roce_paused {
+                        return Err(invalid("pipespec fill arrived while RoCE collectives are paused"));
+                    }
+                    let (graph, ctrls, owned) = decode_pipe_fill(executor.manifest(), &bytes)?;
+                    let uploads: Vec<_> = owned
+                        .iter()
+                        .map(|u| Upload {
+                            buffer: &u.buffer,
+                            offset: u.offset,
+                            bytes: &u.bytes,
+                        })
+                        .collect();
+                    executor.run_pipespec_fill_batch(graph, &ctrls, &uploads)?;
+                    watchdog_state.record_progress();
                 }
                 PREPARE | PREPARE_MORE => {
                     if roce_paused {

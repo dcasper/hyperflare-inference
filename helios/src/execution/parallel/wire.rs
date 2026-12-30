@@ -41,6 +41,8 @@ pub(super) const GRAMMAR_MASKS: u8 = 24;
 pub(super) const DISK_PROGRESS: u8 = 25;
 pub(super) const RESIZE_KV: u8 = 26;
 pub(super) const RESIZED_KV: u8 = 27;
+pub(super) const PIPESPEC_CTRL: u8 = 28;
+pub(super) const PIPESPEC_FILL: u8 = 29;
 /// Sub-operations carried in the first byte of a `SLEEP` frame payload.
 pub(super) const SLEEP_OP_EXECUTE: u8 = 0;
 pub(super) const SLEEP_OP_VALIDATE: u8 = 1;
@@ -455,6 +457,90 @@ impl Channel {
 
 pub(super) fn number(bytes: &mut Vec<u8>, value: usize) {
     bytes.extend_from_slice(&(value as u64).to_le_bytes());
+}
+
+pub(super) fn encode_pipe_ctrl(ctrl: &[i64; 16]) -> [u8; 128] {
+    let mut out = [0u8; 128];
+    for (i, v) in ctrl.iter().enumerate() {
+        out[i * 8..(i + 1) * 8].copy_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+pub(super) fn decode_pipe_ctrl(bytes: &[u8]) -> Result<[i64; 16]> {
+    if bytes.len() != 128 {
+        return Err(invalid("unexpected pipespec control payload size"));
+    }
+    let mut out = [0i64; 16];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = i64::from_le_bytes(bytes[i * 8..(i + 1) * 8].try_into().unwrap());
+    }
+    Ok(out)
+}
+
+pub(super) fn encode_pipe_fill(
+    manifest: &ExecutionManifest,
+    graph: usize,
+    ctrls: &[[i64; 16]],
+    uploads: &[Upload<'_>],
+) -> Result<Vec<u8>> {
+    let mut packet = Vec::with_capacity(16 + ctrls.len() * 128 + 8 + uploads.len() * 64);
+    number(&mut packet, graph);
+    number(&mut packet, ctrls.len());
+    for ctrl in ctrls {
+        packet.extend_from_slice(&encode_pipe_ctrl(ctrl));
+    }
+    number(&mut packet, uploads.len());
+    for upload in uploads {
+        let index = manifest
+            .buffers
+            .iter()
+            .filter(|b| !is_rank_local_cache_buffer(&b.name))
+            .position(|b| b.name == upload.buffer)
+            .ok_or_else(|| invalid("pipespec fill upload buffer is absent"))?;
+        number(&mut packet, index);
+        number(&mut packet, upload.offset);
+        number(&mut packet, upload.bytes.len());
+        packet.extend_from_slice(upload.bytes);
+    }
+    Ok(packet)
+}
+
+pub(super) fn decode_pipe_fill(
+    manifest: &ExecutionManifest,
+    bytes: &[u8],
+) -> Result<(usize, Vec<[i64; 16]>, Vec<OwnedUpload>)> {
+    let mut reader = Reader(bytes);
+    let graph = reader.number()?;
+    let ctrl_count = reader.number()?;
+    let mut ctrls = Vec::with_capacity(ctrl_count);
+    for _ in 0..ctrl_count {
+        ctrls.push(decode_pipe_ctrl(reader.bytes(128)?)?);
+    }
+    let count = reader.number()?;
+    let shared: Vec<&str> = manifest
+        .buffers
+        .iter()
+        .filter(|b| !is_rank_local_cache_buffer(&b.name))
+        .map(|b| b.name.as_str())
+        .collect();
+    let mut owned = Vec::with_capacity(count);
+    for _ in 0..count {
+        let index = reader.number()?;
+        let offset = reader.number()?;
+        let len = reader.number()?;
+        let data = reader.bytes(len)?;
+        let &name = shared
+            .get(index)
+            .ok_or_else(|| invalid("pipespec fill buffer index out of range"))?;
+        owned.push(OwnedUpload {
+            buffer: name.to_owned(),
+            offset,
+            bytes: data.to_vec(),
+        });
+    }
+    reader.end()?;
+    Ok((graph, ctrls, owned))
 }
 
 pub(super) fn encode_kv_migration_request(

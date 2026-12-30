@@ -1419,6 +1419,16 @@ impl State {
         self.completed |= 1 << rank;
         Ok(())
     }
+
+    fn finish_ephemeral(&mut self, rank: usize, sequence: u64, ranks: usize) -> Result<()> {
+        self.finish(rank, sequence)?;
+        if self.completed == (1 << ranks) - 1 {
+            self.sequence = 0;
+            self.submitted = 0;
+            self.completed = 0;
+        }
+        Ok(())
+    }
 }
 
 /// Host-accessible (`MAPPED_HOST`) destination registered by a rank's `Transfers::new`
@@ -3377,6 +3387,29 @@ impl Shared {
         }
         error.map_or(Ok(()), Err)
     }
+
+    fn finish_ephemeral(&self, rank: usize, sequence: u64) -> Result<()> {
+        if rank >= self.ranks {
+            return Err("invalid Engram submission identity".into());
+        }
+        let mut error = None;
+        for layer in &self.layers {
+            let (lane, state_rank, state_ranks) = layer.lane_routing(rank, self.ranks);
+            let mut states = layer.states[lane]
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let frame = sequence as usize % STAGING_FRAMES;
+            states[frame].finish_ephemeral(state_rank, sequence, state_ranks)?;
+            error = error.or_else(|| {
+                layer.staging[lane][frame]
+                    .error
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+            });
+        }
+        error.map_or(Ok(()), Err)
+    }
 }
 
 /// Quantize total materialized row-cache bytes into power-of-two tiers so small
@@ -3734,6 +3767,9 @@ impl Transfers {
     }
     pub fn finish(&self, sequence: u64) -> Result<()> {
         self.binding.shared.finish(self.binding.rank, sequence)
+    }
+    pub fn finish_ephemeral(&self, sequence: u64) -> Result<()> {
+        self.binding.shared.finish_ephemeral(self.binding.rank, sequence)
     }
     pub fn cancel(&self) {
         for layer in &self.binding.shared.layers {
