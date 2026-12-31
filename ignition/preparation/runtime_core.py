@@ -732,6 +732,7 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
                        max_irreducible_min_compute_sms=max_irreducible_min_compute_sms), allocations=[asdict(a) for a in allocations], discover_allocations=True,
         modules=extra_modules,
         events=prepared.export_events, numeric=numeric, inactive=inactive,
+        disk_backed_spans=storage.disk_hibernated_spans(),
         parameter_layouts=parameter_layouts, zero_ranges=zero_ranges, transports=transports,
         device_address_floor=storage.EXTERNAL_FLOOR if storage.integrated else 0,
         device_window=getattr(storage, "device_window", None),

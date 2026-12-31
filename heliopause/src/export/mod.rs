@@ -268,6 +268,14 @@ pub(crate) struct ResolvedStridedInitializer {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct DiskBackedSpan {
+    pub address: u64,
+    pub size: u64,
+    pub path: PathBuf,
+    pub offset: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct CaptureRequest {
     pub path: PathBuf,
     #[serde(default)]
@@ -304,6 +312,8 @@ pub(crate) struct CaptureRequest {
     pub numeric: Vec<(u64, u64)>,
     #[serde(default)]
     pub inactive: Vec<(u64, u64)>,
+    #[serde(default)]
+    pub disk_backed_spans: Vec<DiskBackedSpan>,
     #[serde(default)]
     pub roots: Vec<String>,
     #[serde(default)]

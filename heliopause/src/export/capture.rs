@@ -1538,6 +1538,60 @@ struct DownloadSlot {
     offset: u64,
     nbytes: usize,
 }
+struct OpenDiskSpan {
+    address: u64,
+    size: u64,
+    file_offset: u64,
+    file: Arc<std::fs::File>,
+}
+
+struct DiskBackedSpans {
+    spans: Vec<OpenDiskSpan>,
+}
+
+impl DiskBackedSpans {
+    fn open(raw: &[super::DiskBackedSpan]) -> ExportResult<Option<Arc<Self>>> {
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let mut files: HashMap<PathBuf, Arc<std::fs::File>> = HashMap::new();
+        let mut spans = Vec::with_capacity(raw.len());
+        for s in raw {
+            if s.size == 0 {
+                continue;
+            }
+            s.address
+                .checked_add(s.size)
+                .ok_or_else(|| invalid("disk-backed span address overflow"))?;
+            let file = if let Some(existing) = files.get(&s.path) {
+                Arc::clone(existing)
+            } else {
+                let opened = Arc::new(std::fs::File::open(&s.path).map_err(|e| {
+                    invalid(format!("opening disk-backed weight span {:?}: {e}", s.path))
+                })?);
+                files.insert(s.path.clone(), Arc::clone(&opened));
+                opened
+            };
+            spans.push(OpenDiskSpan {
+                address: s.address,
+                size: s.size,
+                file_offset: s.offset,
+                file,
+            });
+        }
+        if spans.is_empty() {
+            return Ok(None);
+        }
+        spans.sort_unstable_by_key(|s| s.address);
+        for w in spans.windows(2) {
+            if w[0].address + w[0].size > w[1].address {
+                return Err(invalid("overlapping disk-backed weight spans"));
+            }
+        }
+        Ok(Some(Arc::new(Self { spans })))
+    }
+}
+
 struct Downloader<'a> {
     cuda: &'a Cuda,
     stream: Handle,
@@ -1545,6 +1599,7 @@ struct Downloader<'a> {
     slots: Vec<DownloadSlot>,
     drained: bool,
     downloaded: u64,
+    disk_backed: Option<Arc<DiskBackedSpans>>,
     #[cfg(test)]
     copies: u64,
 }
@@ -1552,6 +1607,12 @@ impl<'a> Downloader<'a> {
     const CHUNK: usize = 8 << 20;
     const FENCE_BYTES: usize = 64;
     fn new(cuda: &'a Cuda) -> ExportResult<Self> {
+        Self::with_disk_backed(cuda, None)
+    }
+    fn with_disk_backed(
+        cuda: &'a Cuda,
+        disk_backed: Option<Arc<DiskBackedSpans>>,
+    ) -> ExportResult<Self> {
         let mut this = Self {
             cuda,
             stream: std::ptr::null_mut(),
@@ -1559,6 +1620,7 @@ impl<'a> Downloader<'a> {
             slots: Vec::new(),
             drained: true,
             downloaded: 0,
+            disk_backed,
             #[cfg(test)]
             copies: 0,
         };
@@ -1654,6 +1716,89 @@ impl<'a> Downloader<'a> {
             ))
         })
     }
+    /// Copy `[gpu_addr, gpu_addr + output.len())` into `output`, reading any disk-hibernated
+    /// sub-ranges via `pread` and queuing `cuMemcpyDtoHAsync_v2` for live GPU sub-ranges.
+    /// Returns `true` if any GPU copy was queued.
+    fn copy_device_slice(
+        &mut self,
+        gpu_addr: u64,
+        output: &mut [u8],
+        label: impl Fn(u64, usize) -> String,
+    ) -> ExportResult<bool> {
+        if output.is_empty() {
+            return Ok(false);
+        }
+        let Some(backed) = self.disk_backed.as_ref() else {
+            self.drained = false;
+            self.downloaded += output.len() as u64;
+            #[cfg(test)]
+            { self.copies += 1; }
+            cu!(
+                self.cuda,
+                "cuMemcpyDtoHAsync_v2",
+                (Handle, u64, usize, Handle),
+                output.as_mut_ptr().cast(),
+                gpu_addr,
+                output.len(),
+                self.stream
+            )
+            .map_err(|error| invalid(format!("{}: {error}", label(gpu_addr, output.len()))))?;
+            return Ok(true);
+        };
+        #[cfg(unix)]
+        use std::os::unix::fs::FileExt;
+        let spans = &backed.spans;
+        let end_addr = gpu_addr + output.len() as u64;
+        let mut idx = spans.partition_point(|s| s.address + s.size <= gpu_addr);
+        let mut cur = gpu_addr;
+        let mut pos = 0usize;
+        let mut queued_gpu = false;
+        while cur < end_addr {
+            if idx < spans.len() && spans[idx].address <= cur {
+                let s = &spans[idx];
+                let stop = (s.address + s.size).min(end_addr);
+                let len = (stop - cur) as usize;
+                let foff = s.file_offset + (cur - s.address);
+                #[cfg(unix)]
+                s.file
+                    .read_exact_at(&mut output[pos..pos + len], foff)
+                    .map_err(|error| invalid(format!("{} (disk-backed): {error}", label(cur, len))))?;
+                #[cfg(not(unix))]
+                return Err(invalid("disk-backed weight spans require unix pread"));
+                self.downloaded += len as u64;
+                cur = stop;
+                pos += len;
+                if cur >= s.address + s.size {
+                    idx += 1;
+                }
+            } else {
+                let stop = if idx < spans.len() {
+                    spans[idx].address.min(end_addr)
+                } else {
+                    end_addr
+                };
+                let len = (stop - cur) as usize;
+                self.drained = false;
+                self.downloaded += len as u64;
+                #[cfg(test)]
+                { self.copies += 1; }
+                cu!(
+                    self.cuda,
+                    "cuMemcpyDtoHAsync_v2",
+                    (Handle, u64, usize, Handle),
+                    output[pos..pos + len].as_mut_ptr().cast(),
+                    cur,
+                    len,
+                    self.stream
+                )
+                .map_err(|error| invalid(format!("{}: {error}", label(cur, len))))?;
+                queued_gpu = true;
+                cur = stop;
+                pos += len;
+            }
+        }
+        Ok(queued_gpu)
+    }
     fn read(&mut self, address: u64, memory: &str, output: &mut [u8]) -> ExportResult<()> {
         if memory == "mapped_host" {
             unsafe {
@@ -1666,25 +1811,17 @@ impl<'a> Downloader<'a> {
             return Ok(());
         }
         for (index, chunk) in output.chunks_mut(Self::CHUNK).enumerate() {
-            self.drained = false;
-            self.downloaded += chunk.len() as u64;
-            #[cfg(test)]
-            { self.copies += 1; }
             let pointer = self.slots[0].pointer;
-            cu!(
-                self.cuda,
-                "cuMemcpyDtoHAsync_v2",
-                (Handle, u64, usize, Handle),
-                pointer,
+            let dst = unsafe { std::slice::from_raw_parts_mut(pointer.cast::<u8>(), chunk.len()) };
+            let queued = self.copy_device_slice(
                 address + (index * Self::CHUNK) as u64,
-                chunk.len(),
-                self.stream
-            ).map_err(|error| invalid(format!(
-                "reading {memory} storage at {:#x}+{}: {error}",
-                address + (index * Self::CHUNK) as u64, chunk.len()
-            )))?;
-            self.flush_d2h_tail(pointer.cast::<u8>(), chunk.len())?;
-            self.drain()?;
+                dst,
+                |addr, len| format!("reading {memory} storage at {addr:#x}+{len}"),
+            )?;
+            if queued {
+                self.flush_d2h_tail(pointer.cast::<u8>(), chunk.len())?;
+                self.drain()?;
+            }
             chunk.copy_from_slice(unsafe {
                 std::slice::from_raw_parts(pointer.cast::<u8>(), chunk.len())
             });
@@ -1733,23 +1870,18 @@ impl<'a> Downloader<'a> {
                 slot.nbytes = size;
                 (slot.pointer, slot.event)
             };
-            self.drained = false;
-            self.downloaded += size as u64;
-            #[cfg(test)]
-            { self.copies += 1; }
-            cu!(
-                self.cuda,
-                "cuMemcpyDtoHAsync_v2",
-                (Handle, u64, usize, Handle),
-                slot_ptr,
+            let dst = unsafe { std::slice::from_raw_parts_mut(slot_ptr.cast::<u8>(), size) };
+            let queued = self.copy_device_slice(
                 allocation.address + offset,
-                size,
-                self.stream
-            ).map_err(|error| invalid(format!(
-                "scanning allocation {:?} ({}) at {:#x}+{}, offset {offset}: {error}",
-                allocation.name, allocation.memory, allocation.address + offset, size
-            )))?;
-            self.flush_d2h_tail(slot_ptr.cast::<u8>(), size)?;
+                dst,
+                |addr, len| format!(
+                    "scanning allocation {:?} ({}) at {addr:#x}+{len}, offset {offset}",
+                    allocation.name, allocation.memory
+                ),
+            )?;
+            if queued {
+                self.flush_d2h_tail(slot_ptr.cast::<u8>(), size)?;
+            }
             cu!(
                 self.cuda,
                 "cuEventRecord",
@@ -2395,17 +2527,15 @@ impl PackedDownload<'_, '_> {
                 if output.is_empty() {
                     return Ok(());
                 }
-                downloader.drained = false;
-                downloader.downloaded += output.len() as u64;
-                #[cfg(test)]
-                { downloader.copies += 1; }
-                d2h_end = copied + (source - span_start) as usize + output.len();
-                cu!(downloader.cuda, "cuMemcpyDtoHAsync_v2", (Handle, u64, usize, Handle),
-                    output.as_mut_ptr().cast(), self.allocation.address + source, output.len(), downloader.stream)
-                    .map_err(|error| invalid(format!(
-                        "packing allocation {:?} at {:#x}+{}: {error}",
-                        self.allocation.name, self.allocation.address + source, output.len()
-                    )))
+                let queued = downloader.copy_device_slice(
+                    self.allocation.address + source,
+                    output,
+                    |addr, len| format!("packing allocation {:?} at {addr:#x}+{len}", self.allocation.name),
+                )?;
+                if queued {
+                    d2h_end = copied + (source - span_start) as usize + output.len();
+                }
+                Ok(())
             })?;
             copied += bytes;
             logical += length;
@@ -2557,17 +2687,14 @@ impl<'a, 'cuda> WeightDownload<'a, 'cuda> {
                         output.as_mut_ptr(), output.len());
                 }
             } else {
-                downloader.drained = false;
-                downloader.downloaded += output.len() as u64;
-                #[cfg(test)]
-                { downloader.copies += 1; }
-                d2h_end = (offset - destination) as usize + output.len();
-                cu!(downloader.cuda, "cuMemcpyDtoHAsync_v2", (Handle, u64, usize, Handle),
-                    output.as_mut_ptr().cast(), allocation.address + offset, output.len(), downloader.stream)
-                    .map_err(|error| invalid(format!(
-                        "reading weight allocation {:?} at {:#x}+{}: {error}",
-                        allocation.name, allocation.address + offset, output.len()
-                    )))?;
+                let queued = downloader.copy_device_slice(
+                    allocation.address + offset,
+                    output,
+                    |addr, len| format!("reading weight allocation {:?} at {addr:#x}+{len}", allocation.name),
+                )?;
+                if queued {
+                    d2h_end = (offset - destination) as usize + output.len();
+                }
             }
             Ok(())
         })?;
@@ -2626,11 +2753,12 @@ struct AllocationCommit {
 fn commit_allocations(
     context: usize,
     store: &super::blob::BlobStore,
+    disk_backed: Option<Arc<DiskBackedSpans>>,
     jobs: std::sync::mpsc::Receiver<AllocationCommit>,
 ) -> ExportResult<u64> {
     let cuda = Cuda::new()?;
     let _context = ContextGuard::enter(&cuda, context)?;
-    let mut downloader = Downloader::new(&cuda)?;
+    let mut downloader = Downloader::with_disk_backed(&cuda, disk_backed)?;
     let result = (|| -> ExportResult<()> {
         for job in jobs {
             let size = job.spans.iter().map(|&(_, n)| n).sum();
@@ -2658,12 +2786,21 @@ fn with_allocation_commits<T>(
     store: Option<&super::blob::BlobStore>,
     produce: impl FnOnce(Option<&std::sync::mpsc::SyncSender<AllocationCommit>>) -> ExportResult<T>,
 ) -> ExportResult<(T, u64)> {
+    with_allocation_commits_backed(context, store, None, produce)
+}
+
+fn with_allocation_commits_backed<T>(
+    context: usize,
+    store: Option<&super::blob::BlobStore>,
+    disk_backed: Option<Arc<DiskBackedSpans>>,
+    produce: impl FnOnce(Option<&std::sync::mpsc::SyncSender<AllocationCommit>>) -> ExportResult<T>,
+) -> ExportResult<(T, u64)> {
     std::thread::scope(|scope| {
         let (commits, worker) = if let Some(store) = store {
             let (sender, receiver) = std::sync::mpsc::sync_channel(0);
             (
                 Some(sender),
-                Some(scope.spawn(move || commit_allocations(context, store, receiver))),
+                Some(scope.spawn(move || commit_allocations(context, store, disk_backed, receiver))),
             )
         } else {
             (None, None)
@@ -4591,9 +4728,10 @@ pub(crate) fn capture_rank(
     for line in reach.unresolved_report(&output.index.ranks[0].functions) {
         eprintln!("export: rank {}: {line}", request.rank);
     }
+    let disk_backed = DiskBackedSpans::open(&request.disk_backed_spans)?;
     let module_phase = progress.phase("Capture compiled modules and globals", None);
     let mut module_bytes = 0u64;
-    let mut downloader = Downloader::new(&cuda)?;
+    let mut downloader = Downloader::with_disk_backed(&cuda, disk_backed.clone())?;
     let mut keep_by_module: HashMap<String, BTreeSet<String>> = HashMap::new();
     for function in &output.index.ranks[0].functions {
         keep_by_module
@@ -4782,9 +4920,10 @@ pub(crate) fn capture_rank(
             .transpose()?
     };
     let adapter_va_bits = crate::runtime_core::address_space::virtual_address_bits(device);
-    let (_, committed_downloads) = with_allocation_commits(
+    let (_, committed_downloads) = with_allocation_commits_backed(
         request.context,
         store.as_ref(),
+        disk_backed.clone(),
         |commits| {
             while let Some(allocation) = reach.take()? {
                 check_retained_allocation_bounds(

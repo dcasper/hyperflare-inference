@@ -157,7 +157,7 @@ class CoreStorage:
                 self.EXTERNAL_FLOOR = 0x900000000
                 self.DEVICE_BASE = 0x0c00000000
                 self.RESERVATION_BYTES = 48 << 30
-        self._persistent_total_bytes = min(properties.total_memory, max(self.RESERVATION_BYTES // 4, self.RESERVATION_BYTES // 2 - (1 << 30)))
+        self._persistent_total_bytes = min(properties.total_memory, (self.RESERVATION_BYTES // 2) - (640 << 20) if self.RESERVATION_BYTES <= (16 << 30) else max(self.RESERVATION_BYTES // 4, self.RESERVATION_BYTES // 2 - (1 << 30)))
         self._retention_scope = False
         self._retention_pool = None
         self._warmup_pool = None
@@ -228,6 +228,11 @@ class CoreStorage:
         self._hibernation_poisoned = False
         self._active_scopes = []
         self._nested_pool_depth = 0
+        self._disk_hibernated_spans = []
+        self._disk_hibernate_fd = None
+        self._disk_hibernate_path = None
+        self._disk_hibernate_offset = 0
+        self._zero_stub_handle = None
         self.peer_storage = None
         # RoCEnante runtime whose regions this storage holds; export records at most one per rank.
         self.transports = _SingleTransportList()
@@ -623,6 +628,167 @@ class CoreStorage:
         with region._mapped_span(addr, size, on_unmap_error=_poison):
             self.cuda.call("cuMemcpyHtoD_v2", C.c_uint64(addr), C.c_void_p(cpu_buf.data_ptr()), C.c_size_t(size))
 
+    def disk_hibernated_spans(self) -> list[dict]:
+        """Return JSON-serializable descriptors for disk-hibernated persistent spans."""
+        return [
+            {"address": int(addr), "size": int(size), "path": str(path), "offset": int(off)}
+            for addr, size, path, off in getattr(self, "_disk_hibernated_spans", ())
+        ]
+
+    def _ensure_disk_hibernate_backing(self):
+        if self._disk_hibernate_fd is None:
+            import tempfile
+            tmp_dir = os.environ.get("FLARE_HIBERNATE_DIR", tempfile.gettempdir())
+            path = os.path.join(tmp_dir, f"flare_hibernate_r{self.rank}_{os.getpid()}.bin")
+            self._disk_hibernate_fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+            self._disk_hibernate_path = path
+            self._disk_hibernate_offset = 0
+        if self._zero_stub_handle is None:
+            gran = int(self.granularity)
+            handle = C.c_uint64()
+            properties = _Properties(
+                1, 0 if os.name == "nt" else 1, _Location(1, self.device), None,
+                (C.c_ubyte * 8)(0, int(self.gpudirect), 0, 0, 0, 0, 0, 0),
+            )
+            self.cuda.call("cuMemCreate", C.byref(handle), C.c_size_t(gran), C.byref(properties), C.c_uint64(0))
+            # Zero-fill the single 2 MiB stub handle once via temporary VA reservation
+            va = C.c_uint64()
+            self.cuda.call("cuMemAddressReserve", C.byref(va), C.c_size_t(gran), C.c_size_t(gran), C.c_uint64(0), C.c_uint64(0))
+            try:
+                self.cuda.call("cuMemMap", va, C.c_size_t(gran), C.c_size_t(0), handle, C.c_uint64(0))
+                try:
+                    access = _Access(_Location(1, self.device), 3)
+                    self.cuda.call("cuMemSetAccess", va, C.c_size_t(gran), C.byref(access), C.c_size_t(1))
+                    self.cuda.call("cuMemsetD8_v2", va, C.c_ubyte(0), C.c_size_t(gran))
+                    self.cuda.call("cuCtxSynchronize")
+                finally:
+                    self.cuda.call("cuMemUnmap", va, C.c_size_t(gran))
+            finally:
+                self.cuda.call("cuMemAddressFree", va, C.c_size_t(gran))
+            self._zero_stub_handle = handle
+
+    def hibernate_persistent_to_disk(self, tensors) -> int:
+        """Spill whole persistent mappings covered by `tensors` to NVMe, free their physical
+        GPU/nvmap pages, and alias a single 2 MiB zero handle over those VAs for graph capture.
+
+        Heliopause reads the true packed bytes directly from the spill file during core export.
+        """
+        import torch
+
+        ranges = []
+        for tensor in tensors:
+            if (isinstance(tensor, torch.Tensor) and tensor.is_cuda
+                    and tensor.numel() and tensor.is_contiguous()):
+                lo = tensor.data_ptr()
+                ranges.append((lo, lo + tensor.numel() * tensor.element_size(), True))
+        if not ranges:
+            return 0
+        target_ends = {hi for _, hi, _ in ranges}
+        for arena in self._persistent_arenas:
+            if arena.closed:
+                continue
+            ranges.extend((lo, hi, False) for lo, hi in arena.padding)
+            tail = arena.region.address + arena.used
+            if arena.used < arena.region.nbytes and tail in target_ends:
+                ranges.append((tail, arena.region.address + arena.region.nbytes, False))
+        ranges.sort()
+        merged = []
+        for lo, hi, target in ranges:
+            if merged and lo <= merged[-1][1]:
+                start, end, has_target = merged[-1]
+                merged[-1] = (start, max(end, hi), has_target or target)
+            else:
+                merged.append((lo, hi, target))
+        spans = [(lo, hi) for lo, hi, target in merged if target]
+        if not spans:
+            return 0
+
+        self._ensure_disk_hibernate_backing()
+        torch.cuda.synchronize(self.device)
+        gran = int(self.granularity)
+        chunk_bytes = 16 << 20
+        host_buf = bytearray(chunk_bytes)
+        host_arr = (C.c_ubyte * chunk_bytes).from_buffer(host_buf)
+        host_ptr = C.addressof(host_arr)
+        access = _Access(_Location(1, self.device), 3)
+        freed = 0
+
+        for region in self.persistent_regions:
+            if region.closed or not region.mappings:
+                continue
+            disk_set = getattr(region, "_disk_hibernated_mappings", None)
+            if disk_set is None:
+                disk_set = set()
+                region._disk_hibernated_mappings = disk_set
+            for addr, size in region.mappings:
+                if (addr, size) in disk_set or (addr, size) in region._hibernated_mappings:
+                    continue
+                index = bisect_right(spans, addr, key=lambda span: span[0]) - 1
+                if index >= 0 and addr + size <= spans[index][1]:
+                    file_off = self._disk_hibernate_offset
+                    copied = 0
+                    while copied < size:
+                        step = min(chunk_bytes, size - copied)
+                        self.cuda.call(
+                            "cuMemcpyDtoH_v2",
+                            C.c_void_p(host_ptr),
+                            C.c_uint64(addr + copied),
+                            C.c_size_t(step),
+                        )
+                        written = 0
+                        mv = memoryview(host_buf)[:step]
+                        while written < step:
+                            n = os.pwrite(self._disk_hibernate_fd, mv[written:], file_off + copied + written)
+                            if n <= 0:
+                                raise OSError("short pwrite to disk hibernation file")
+                            written += n
+                        copied += step
+                    try:
+                        os.fdatasync(self._disk_hibernate_fd)
+                        if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+                            os.posix_fadvise(self._disk_hibernate_fd, file_off, size, os.POSIX_FADV_DONTNEED)
+                    except OSError:
+                        pass
+                    self._disk_hibernate_offset += size
+                    # Release real physical pages and alias the single 2 MiB zero handle over the VA span
+                    self.cuda.call("cuMemUnmap", C.c_uint64(addr), C.c_size_t(size))
+                    for off in range(0, size, gran):
+                        self.cuda.call(
+                            "cuMemMap",
+                            C.c_uint64(addr + off),
+                            C.c_size_t(gran),
+                            C.c_size_t(0),
+                            self._zero_stub_handle,
+                            C.c_uint64(0),
+                        )
+                    self.cuda.call("cuMemSetAccess", C.c_uint64(addr), C.c_size_t(size), C.byref(access), C.c_size_t(1))
+                    disk_set.add((addr, size))
+                    self._disk_hibernated_spans.append((addr, size, self._disk_hibernate_path, file_off))
+                    freed += size
+        del host_arr, host_buf
+        return freed
+
+    def _cleanup_disk_hibernate(self) -> None:
+        if getattr(self, "_zero_stub_handle", None) is not None:
+            try:
+                self.cuda.call("cuMemRelease", self._zero_stub_handle)
+            except Exception:
+                pass
+            self._zero_stub_handle = None
+        if getattr(self, "_disk_hibernate_fd", None) is not None:
+            try:
+                os.close(self._disk_hibernate_fd)
+            except OSError:
+                pass
+            self._disk_hibernate_fd = None
+        if getattr(self, "_disk_hibernate_path", None) is not None:
+            try:
+                os.unlink(self._disk_hibernate_path)
+            except OSError:
+                pass
+            self._disk_hibernate_path = None
+        self._disk_hibernated_spans = []
+
     def discard_hibernated_persistent(self) -> int:
         """Drop host backup buffers for hibernated spans during error unwind without remapping.
 
@@ -841,6 +1007,7 @@ class CoreStorage:
         if not self._persistent_closed:
             self.cuda.call("cuCtxSynchronize")
             self.discard_hibernated_persistent()
+            self._cleanup_disk_hibernate()
             scope = getattr(self, "_device_constant_scope", None)
             if scope is not None:
                 scope.clear()
