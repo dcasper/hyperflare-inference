@@ -559,6 +559,20 @@ pub trait CacheAgreement {
         Ok(local_device)
     }
 
+    /// Agree across cluster ranks on per-snapshot VMM-aliased KV page ranges,
+    /// taking the elementwise union `[min(start), max(end))` across every rank
+    /// so rank zero's scheduler excludes every KV page physically aliased by a
+    /// snapshot continuation row on any rank (for example, asymmetric PP stages).
+    ///
+    /// Single-host callers inherit this default because `allocate_cache_capacity`
+    /// has already unioned across all local ranks.
+    fn snapshot_pages(
+        &mut self,
+        local: &[std::ops::Range<u32>],
+    ) -> Result<Vec<std::ops::Range<u32>>> {
+        Ok(local.to_vec())
+    }
+
     fn pool(
         &mut self,
         offer: crate::offload::shard::PoolOffer,

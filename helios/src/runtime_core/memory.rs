@@ -5059,6 +5059,7 @@ impl NativeModel {
                     execution,
                     &limiting,
                     host_ram_avail,
+                    agree,
                 )?
             }
         };
@@ -5197,6 +5198,7 @@ impl NativeModel {
         execution: u64,
         limiting: &str,
         host_ram_avail: u64,
+        agree: &mut dyn super::model::CacheAgreement,
     ) -> Result<PendingCapacityPublication> {
         let snapshots = rows - execution;
         // Scheduler page ids count the model contract's tokens per page, which
@@ -5287,6 +5289,7 @@ impl NativeModel {
                 *range = 0..0;
             }
         }
+        let aliases = agree.snapshot_pages(&aliases)?;
         for geometry in &mut geometry {
             geometry.snapshot_pages = aliases.clone();
         }

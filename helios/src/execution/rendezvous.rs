@@ -1006,6 +1006,99 @@ pub fn propose_device_pages(stream: &mut RankStream, local: u64) -> Result<u64> 
     Ok(agreed)
 }
 
+fn encode_snapshot_pages(ranges: &[std::ops::Range<u32>]) -> Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(8 + ranges.len().saturating_mul(8));
+    bytes.extend_from_slice(&(ranges.len() as u64).to_le_bytes());
+    for range in ranges {
+        if range.start > range.end {
+            return Err(failure("snapshot page range start exceeds end"));
+        }
+        bytes.extend_from_slice(&range.start.to_le_bytes());
+        bytes.extend_from_slice(&range.end.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
+fn decode_snapshot_pages(bytes: &[u8], expected_len: usize) -> Result<Vec<std::ops::Range<u32>>> {
+    if bytes.len() < 8 {
+        return Err(failure("malformed snapshot page agreement frame"));
+    }
+    let count = usize::try_from(u64::from_le_bytes(bytes[..8].try_into().unwrap()))
+        .map_err(|_| failure("malformed snapshot page agreement frame"))?;
+    let expected_bytes = 8usize
+        .checked_add(expected_len.checked_mul(8).ok_or_else(|| failure("malformed snapshot page agreement frame"))?)
+        .ok_or_else(|| failure("malformed snapshot page agreement frame"))?;
+    if count != expected_len || bytes.len() != expected_bytes {
+        return Err(failure("malformed snapshot page agreement frame"));
+    }
+    let mut out = Vec::with_capacity(expected_len);
+    for chunk in bytes[8..].chunks_exact(8) {
+        let start = u32::from_le_bytes(chunk[..4].try_into().unwrap());
+        let end = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
+        if start > end {
+            return Err(failure("malformed snapshot page agreement frame"));
+        }
+        out.push(if start == end { 0..0 } else { start..end });
+    }
+    Ok(out)
+}
+
+fn union_snapshot_page_ranges(
+    dst: &mut [std::ops::Range<u32>],
+    src: &[std::ops::Range<u32>],
+) {
+    for (union, range) in dst.iter_mut().zip(src) {
+        if range.start >= range.end {
+            continue;
+        }
+        if union.start >= union.end {
+            *union = range.clone();
+        } else {
+            union.start = union.start.min(range.start);
+            union.end = union.end.max(range.end);
+        }
+    }
+}
+
+/// Rank zero: agree across all cluster ranks on the elementwise union `[min(start), max(end))`
+/// of per-snapshot aliased KV page ranges, then broadcast the agreed union to every peer.
+pub fn agree_snapshot_pages(
+    peers: &mut [RankStream],
+    local: &[std::ops::Range<u32>],
+) -> Result<Vec<std::ops::Range<u32>>> {
+    let mut agreed: Vec<std::ops::Range<u32>> = local
+        .iter()
+        .map(|r| if r.start >= r.end { 0..0 } else { r.clone() })
+        .collect();
+    for peer in peers.iter_mut() {
+        let remote = decode_snapshot_pages(&read_frame(peer)?, agreed.len())?;
+        union_snapshot_page_ranges(&mut agreed, &remote);
+    }
+    let encoded = encode_snapshot_pages(&agreed)?;
+    for peer in peers.iter_mut() {
+        write_frame(peer, &encoded)?;
+    }
+    Ok(agreed)
+}
+
+/// A peer: propose this rank's local snapshot-aliased KV page ranges and receive the
+/// cluster-wide union covering every rank's physical VMM aliases.
+pub fn propose_snapshot_pages(
+    stream: &mut RankStream,
+    local: &[std::ops::Range<u32>],
+) -> Result<Vec<std::ops::Range<u32>>> {
+    write_frame(stream, &encode_snapshot_pages(local)?)?;
+    let agreed = decode_snapshot_pages(&read_frame(stream)?, local.len())?;
+    for (a, l) in agreed.iter().zip(local) {
+        if l.start < l.end && (a.start >= a.end || a.start > l.start || a.end < l.end) {
+            return Err(failure(
+                "rank zero agreed on narrower snapshot page aliases than this rank requires",
+            ));
+        }
+    }
+    Ok(agreed)
+}
+
 fn record_room(world: usize, reserved_payload: usize) -> Result<usize> {
     world
         .checked_mul(8)
@@ -1371,6 +1464,35 @@ mod tests {
         });
         let err = agree_device_pools(std::slice::from_mut(&mut root), &[16 << 30]).unwrap_err();
         assert!(err.to_string().contains("malformed"), "{err}");
+        sender.join().unwrap();
+    }
+
+    #[test]
+    fn snapshot_pages_agree_on_cluster_union_and_reject_narrowing() {
+        use super::super::rank_stream::test_pair;
+
+        let (r0_p1, mut p1) = test_pair().unwrap();
+        let (r0_p2, mut p2) = test_pair().unwrap();
+        let mut peers = vec![r0_p1, r0_p2];
+        let r0_local = vec![100..120, 0..0, 50..60];
+        let r1_local = vec![90..115, 70..85, 0..0];
+        let r2_local = vec![110..130, 75..90, 40..65];
+        let expected = vec![90..130, 70..90, 40..65];
+
+        let zero = std::thread::spawn(move || agree_snapshot_pages(&mut peers, &r0_local).unwrap());
+        let h1 = std::thread::spawn(move || propose_snapshot_pages(&mut p1, &r1_local).unwrap());
+        let h2 = std::thread::spawn(move || propose_snapshot_pages(&mut p2, &r2_local).unwrap());
+        assert_eq!(zero.join().unwrap(), expected);
+        assert_eq!(h1.join().unwrap(), expected);
+        assert_eq!(h2.join().unwrap(), expected);
+
+        let (mut root, mut peer) = test_pair().unwrap();
+        let sender = std::thread::spawn(move || {
+            let _ = read_frame(&mut root).unwrap();
+            write_frame(&mut root, &encode_snapshot_pages(&[100..110]).unwrap()).unwrap();
+        });
+        let err = propose_snapshot_pages(&mut peer, &[90..120]).unwrap_err();
+        assert!(err.to_string().contains("narrower"), "{err}");
         sender.join().unwrap();
     }
 

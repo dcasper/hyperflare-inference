@@ -952,6 +952,10 @@ pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
             number(&mut bytes, value as usize);
         }
         number(&mut bytes, cache.snapshot_pages.len());
+        for range in &cache.snapshot_pages {
+            number(&mut bytes, range.start as usize);
+            number(&mut bytes, range.end as usize);
+        }
     }
     bytes
 }

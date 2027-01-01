@@ -212,6 +212,17 @@ impl flare_helios::runtime_core::CacheAgreement for Membership {
         }
     }
 
+    fn snapshot_pages(
+        &mut self,
+        local: &[std::ops::Range<u32>],
+    ) -> flare_helios::Result<Vec<std::ops::Range<u32>>> {
+        use flare_helios::execution::rendezvous;
+        match self {
+            Membership::Zero(peers) => rendezvous::agree_snapshot_pages(peers, local),
+            Membership::Peer(stream) => rendezvous::propose_snapshot_pages(stream, local),
+        }
+    }
+
     fn pool(
         &mut self,
         offer: flare_helios::offload::shard::PoolOffer,
