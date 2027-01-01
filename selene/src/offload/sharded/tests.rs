@@ -792,7 +792,7 @@ fn accept_disk_links_caps_mixed_family_handshakes_to_remaining_deadline() {
         [9; 16],
         locals.len() + 1,
         &locals,
-        Some(&[7; 16]),
+        &[[7; 16]],
         Duration::from_millis(120),
         Duration::from_secs(5),
     );
@@ -828,7 +828,7 @@ fn accept_disk_links_caps_mixed_family_handshakes_to_remaining_deadline() {
             [9; 16],
             locals.len() + 1,
             &locals,
-            Some(&[7; 16]),
+            &[[7; 16]],
             Duration::from_millis(120),
             Duration::from_secs(5),
         );

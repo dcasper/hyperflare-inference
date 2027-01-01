@@ -528,9 +528,48 @@ use std::net::TcpListener;
         )
         .unwrap();
         assert!(peer.own(own).is_ok());
-        let wider = vec![geometry(64, &[("kv", 8192)], 8192)];
-        let foreign = Header::new(
-            &wider,
+        // Asymmetric single-rank PP geometry with matching page_tokens & row presence
+        // translates cleanly to the peer's own plane/row sizes and fingerprint.
+        let asymmetric_pp = vec![geometry(64, &[("kv", 8192)], 8192)];
+        let translated = peer
+            .own(
+                Header::new(
+                    &asymmetric_pp,
+                    [7; 32],
+                    [1; 16],
+                    key(128, 0x5a),
+                    None,
+                    [0; 16],
+                    2,
+                    UNIX_EPOCH + Duration::from_secs(1_000_000),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(translated.fingerprint, [3; 16]);
+        assert!(translated.matches(&peer.geometry));
+
+        // Incompatible page_tokens or missing continuation row must still be rejected.
+        let wrong_page_tokens = vec![geometry(128, &[("kv", 4096)], 4096)];
+        let foreign_tokens = Header::new(
+            &wrong_page_tokens,
+            [7; 32],
+            [1; 16],
+            key(128, 0x5a),
+            None,
+            [0; 16],
+            1,
+            UNIX_EPOCH + Duration::from_secs(1_000_000),
+        )
+        .unwrap();
+        assert!(peer.own(foreign_tokens).is_err());
+
+        let two_ranks = vec![
+            geometry(64, &[("kv", 4096)], 4096),
+            geometry(64, &[("kv", 4096)], 4096),
+        ];
+        let foreign_ranks = Header::new(
+            &two_ranks,
             [7; 32],
             [1; 16],
             key(128, 0x5a),
@@ -540,7 +579,7 @@ use std::net::TcpListener;
             UNIX_EPOCH + Duration::from_secs(1_000_000),
         )
         .unwrap();
-        assert!(peer.own(foreign).is_err());
+        assert!(peer.own(foreign_ranks).is_err());
         drop(zero);
     }
 
@@ -630,8 +669,16 @@ use std::net::TcpListener;
                 );
             }
 
+            let mut asymmetric_pp = legacy.clone();
+            asymmetric_pp.header.ranks[0].row_bytes += 4096;
+            let pp_peers = [decode_summary(&summary(&[asymmetric_pp]).unwrap()[5..]).unwrap()];
+            assert_eq!(
+                agree(std::slice::from_ref(&compact), &pp_peers).unwrap(),
+                HashMap::from([(compact.header.key, true)]),
+            );
+
             let mut different = legacy;
-            different.header.ranks[0].row_bytes += 4096;
+            different.header.ranks[0].row_bytes = 0;
             let peers = [decode_summary(&summary(&[different]).unwrap()[5..]).unwrap()];
             assert!(agree(&[compact], &peers).unwrap().is_empty());
         }

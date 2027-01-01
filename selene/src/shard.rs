@@ -1343,17 +1343,38 @@ pub struct Peer {
 }
 
 impl Peer {
-    /// Rank zero's header with this rank's own layout fingerprint, after
-    /// checking that its sizes are this rank's sizes.
+    /// Rank zero's header rewritten for this rank's own cache geometry and layout
+    /// fingerprint. For asymmetric pipeline-parallel ranks, plane and row byte sizes
+    /// are derived from `self.geometry` while enforcing matching rank count, page
+    /// token granularity, and continuation-row presence.
     fn own(&self, mut header: Header) -> Result<Header> {
-        if !header.matches(&self.geometry) {
-            return Err(invalid(format!(
-                "record {} was described with a layout this rank does not have",
-                record::file_name(&header.key)
-            )));
+        if header.matches(&self.geometry) {
+            header.fingerprint = self.fingerprint;
+            return Ok(header);
         }
-        header.fingerprint = self.fingerprint;
-        Ok(header)
+        if header.packed.is_none()
+            && header.ranks.len() == 1
+            && self.geometry.len() == 1
+            && header.page_tokens == self.geometry[0].page_tokens
+            && (header.ranks[0].row_bytes > 0) == (self.geometry[0].row.unit_bytes > 0)
+        {
+            return Header::from_sizes(
+                header.page_tokens,
+                record::rank_sizes(&self.geometry),
+                header.identity,
+                self.fingerprint,
+                header.key,
+                header.parent,
+                header.bucket,
+                header.tail_pages,
+                header.created,
+            )
+            .map(|localized| localized.with_capture_role(header.capture_role()));
+        }
+        Err(invalid(format!(
+            "record {} was described with a layout this rank does not have",
+            record::file_name(&header.key)
+        )))
     }
 
     fn dispatch(&mut self, tag: u8, payload: &[u8]) -> Result<Option<(Kind, JobId, Error)>> {
@@ -1638,13 +1659,31 @@ fn logical_header(header: &Header) -> Result<Header> {
     .with_capture_role(header.capture_role()))
 }
 
-/// Digest of a header without the fields that differ between ranks' files of one record.
+/// Digest of a header without the fields that differ between ranks' files of one record
+/// (fingerprint, row checksum, packed layout, and rank-local plane/row byte sizes).
 fn shape(header: &Header) -> Result<[u8; 16]> {
-    let mut header = logical_header(header)?;
-    header.fingerprint = [0; 16];
-    header.row_checksum = 0;
+    let header = logical_header(header)?;
     let mut hash = Blake2b::<U16>::new();
-    hash.update(header.canonical_encoding()?);
+    hash.update(header.identity);
+    hash.update(header.flags.to_le_bytes());
+    hash.update(header.key.consumed_tokens.to_le_bytes());
+    hash.update(header.key.digest);
+    match header.parent {
+        Some(parent) => {
+            hash.update([1u8]);
+            hash.update(parent.consumed_tokens.to_le_bytes());
+            hash.update(parent.digest);
+        }
+        None => hash.update([0u8]),
+    }
+    hash.update(header.bucket);
+    hash.update(header.page_tokens.to_le_bytes());
+    hash.update(header.tail_pages.to_le_bytes());
+    hash.update(header.created.to_le_bytes());
+    hash.update((header.ranks.len() as u32).to_le_bytes());
+    for rank in &header.ranks {
+        hash.update([u8::from(rank.row_bytes > 0)]);
+    }
     Ok(hash.finalize().into())
 }
 

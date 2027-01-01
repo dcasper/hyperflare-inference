@@ -433,6 +433,7 @@ impl Header {
     }
 
     /// Equal header fields yield equal bytes regardless of the source file version.
+    #[allow(dead_code)]
     pub(crate) fn canonical_encoding(&self) -> Result<[u8; HEADER_BYTES]> {
         if self.packed.is_some() {
             return self.encode();

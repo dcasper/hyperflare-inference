@@ -349,27 +349,21 @@ pub fn join_rank_zero(
         )));
     }
     let mut limits = Vec::with_capacity(addresses.len());
-    for (index, peer) in decoded_replies.into_iter().enumerate() {
+    let mut peer_layouts = Vec::with_capacity(addresses.len());
+    for peer in decoded_replies {
         if let PeerRecord::Enabled {
             layout: peer_layout,
             limit: peer_limit,
             compression: peer_compression,
         } = peer
         {
-            if let Some(layout) = layout
-                && peer_layout != layout
-            {
-                return Err(invalid(format!(
-                    "rank {} describes a different cache layout than rank zero; every rank of a multi-host core must have the same plane and row sizes",
-                    index + 1
-                )));
-            }
             if peer_compression != compression {
                 return Err(invalid(format!(
                     "rank {} selected different lossless KV compression settings; configure the same mode on every rank",
-                    index + 1
+                    peer_layouts.len() + 1
                 )));
             }
+            peer_layouts.push(peer_layout);
             limits.push(peer_limit);
         }
     }
@@ -414,7 +408,7 @@ pub fn join_rank_zero(
         token,
         world,
         &remote,
-        layout.as_ref(),
+        &peer_layouts,
         CONNECT_TIMEOUT,
         HANDSHAKE_TIMEOUT,
     )?;
@@ -524,7 +518,7 @@ pub fn join_peer(
     }
     let RankZeroOffer::Enabled {
         token,
-        layout: zero_layout,
+        layout: _zero_layout,
         limit: zero_limit,
         compression: zero_compression,
         address,
@@ -540,11 +534,6 @@ pub fn join_peer(
             summary: "pool rank agent".into(),
         }));
     };
-    if zero_layout != layout {
-        return Err(invalid(format!(
-            "rank {rank} describes a different cache layout than rank zero; every rank of a multi-host core must have the same plane and row sizes"
-        )));
-    }
     if zero_compression != compression {
         return Err(invalid(format!(
             "rank {rank} selected different lossless KV compression settings; configure the same mode on every rank"
@@ -553,19 +542,13 @@ pub fn join_peer(
     let mut limit = zero_limit.min(limit);
     for (index, peer) in peers.into_iter().enumerate() {
         let PeerRecord::Enabled {
-            layout: peer_layout,
+            layout: _peer_layout,
             limit: peer_limit,
             compression: peer_compression,
         } = peer
         else {
             unreachable!("peer disk-store agreement validated above");
         };
-        if peer_layout != layout {
-            return Err(invalid(format!(
-                "rank {} describes a different cache layout than rank {rank}; every rank of a multi-host core must have the same plane and row sizes",
-                index + 1
-            )));
-        }
         if peer_compression != compression {
             return Err(invalid(format!(
                 "rank {} selected different lossless KV compression settings; configure the same mode on every rank",
@@ -654,7 +637,7 @@ fn accept_disk_links(
     token: [u8; 16],
     world: usize,
     remote: &[SocketAddr],
-    layout: Option<&[u8; 16]>,
+    peer_layouts: &[[u8; 16]],
     connect_timeout: Duration,
     handshake_timeout: Duration,
 ) -> Result<Vec<Link>> {
@@ -689,7 +672,10 @@ fn accept_disk_links(
                 || !(1..world).contains(&rank)
                 || links[rank - 1].is_some()
                 || !peer_ip_matches(address.ip(), remote[rank - 1].ip())
-                || Some(peer_layout) != layout.map(|layout| layout.as_slice())
+                || peer_layouts
+                    .get(rank - 1)
+                    .map(|expected| expected.as_slice())
+                    != Some(peer_layout)
                 || reader.end().is_err()
             {
                 return Ok(());
@@ -1093,6 +1079,99 @@ mod handshake_tests {
         let expected_peer_summary = format!("serving rank zero, limit {expected_limit}");
         assert_eq!(s1.summary, expected_peer_summary);
         assert_eq!(s2.summary, expected_peer_summary);
+        let mut store = offload::open(zero.take().unwrap(), &NoopCopiers).unwrap();
+        store.close().unwrap();
+        s1.join().unwrap();
+        s2.join().unwrap();
+    }
+
+    #[test]
+    fn join_accepts_asymmetric_pp_ranks_with_distinct_plane_and_row_sizes() {
+        let directory =
+            DirGuard(crate::testing::test_directory("sharded", "asymmetric-pp-join").unwrap());
+        let geoms = [
+            geometry(64, &[("kv", 3 * 4096)], 9 * 4096),
+            geometry(64, &[("kv", 3 * 4096)], 11 * 4096),
+            geometry(64, &[("kv", 4 * 4096)], 10 * 4096),
+        ];
+        let prepare = |rank: usize| {
+            let options = PrefixCacheOffload {
+                memory_bytes: Some(0),
+                disk: Some(directory.0.join(format!("rank-{rank}"))),
+                disk_limit: Some(1 << 30),
+                ..Default::default()
+            };
+            offload::prepare_with_inputs(
+                &options,
+                [42; 32],
+                vec![geoms[rank].clone()],
+                vec![(rank, 0)],
+                PrepareInputs {
+                    max_active: 2,
+                    input_staging: 0,
+                    shard: Some((rank, 3)),
+                    integrated: None,
+                    max_sequence_pages: None,
+                },
+                &IdentityRegistrar,
+            )
+            .unwrap()
+            .into_shared()
+            .unwrap()
+        };
+        let zero = prepare(0);
+        let peer1 = prepare(1);
+        let peer2 = prepare(2);
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let (offer1_tx, offer1_rx) = mpsc::channel::<Vec<u8>>();
+        let (offer2_tx, offer2_rx) = mpsc::channel::<Vec<u8>>();
+        let (rec1_tx, rec1_rx) = mpsc::channel::<Vec<u8>>();
+        let (rec2_tx, rec2_rx) = mpsc::channel::<Vec<u8>>();
+        let (all1_tx, all1_rx) = mpsc::channel::<Vec<Vec<u8>>>();
+        let (all2_tx, all2_rx) = mpsc::channel::<Vec<Vec<u8>>>();
+        let factory = Arc::new(NoopCopiers);
+        let f1 = factory.clone();
+        let f2 = factory.clone();
+        let h1 = std::thread::spawn(move || {
+            join_peer(Some(&peer1), 1, f1.as_ref(), |record| {
+                rec1_tx.send(record.to_vec()).unwrap();
+                let offer = offer1_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                let peers = all1_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                let mut records = vec![offer];
+                records.extend(peers);
+                Ok(records)
+            })
+            .unwrap()
+            .unwrap()
+        });
+        let h2 = std::thread::spawn(move || {
+            join_peer(Some(&peer2), 2, f2.as_ref(), |record| {
+                rec2_tx.send(record.to_vec()).unwrap();
+                let offer = offer2_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                let peers = all2_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                let mut records = vec![offer];
+                records.extend(peers);
+                Ok(records)
+            })
+            .unwrap()
+            .unwrap()
+        });
+        join_rank_zero(Some(&zero), &[(addr, addr), (addr, addr)], |mut offers| {
+            let r1 = rec1_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let r2 = rec2_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let o2 = offers.remove(2);
+            let o1 = offers.remove(1);
+            offer1_tx.send(o1).unwrap();
+            offer2_tx.send(o2).unwrap();
+            all1_tx.send(vec![r1.clone(), r2.clone()]).unwrap();
+            all2_tx.send(vec![r1.clone(), r2.clone()]).unwrap();
+            Ok(vec![Vec::new(), r1, r2])
+        })
+        .unwrap()
+        .unwrap();
+        let s1 = h1.join().unwrap();
+        let s2 = h2.join().unwrap();
+        assert_eq!(zero.lock().as_ref().unwrap().shards.len(), 2);
         let mut store = offload::open(zero.take().unwrap(), &NoopCopiers).unwrap();
         store.close().unwrap();
         s1.join().unwrap();
