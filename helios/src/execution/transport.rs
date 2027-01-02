@@ -1519,9 +1519,89 @@ struct Resources {
     park_mode: ParkMode,
 }
 
+/// Large media-only inputs (>= 1 MiB, bound exclusively by `Vision` or `AudioEncode`
+/// graphs) bypass the 2-frame permanently pinned `cuMemHostAlloc` staging ring and copy
+/// directly via stream-ordered `cuMemcpyHtoDAsync_v2` from pageable host memory, saving
+/// 2x the input extent (~24 MiB for `vision_pixel_values`) of pinned RAM on every owning rank.
+const DIRECT_MEDIA_UPLOAD_MIN_BYTES: usize = 1 << 20;
+
+struct PinnedInputLayout {
+    frame_bytes: usize,
+    /// When `Some`, maps each pinned input buffer name to its compacted offset within
+    /// `[0, frame_bytes)`; bound buffers absent from this map use direct pageable H2D.
+    compacted: Option<std::collections::HashMap<String, usize>>,
+}
+
+fn build_pinned_input_layout(
+    manifest: &ExecutionManifest,
+    queued_sm_uploads: bool,
+) -> PinnedInputLayout {
+    if queued_sm_uploads {
+        return PinnedInputLayout {
+            frame_bytes: manifest.input_frame_bytes,
+            compacted: None,
+        };
+    }
+    let mut direct_names = std::collections::HashSet::new();
+    for buffer in &manifest.buffers {
+        if buffer.nbytes < DIRECT_MEDIA_UPLOAD_MIN_BYTES
+            || matches!(buffer.name.as_str(), "frame_index" | "submission_sequence")
+        {
+            continue;
+        }
+        let mut saw_binding = false;
+        let mut media_only = true;
+        for graph in &manifest.graphs {
+            if graph
+                .input_bindings
+                .iter()
+                .any(|binding| binding.buffer_name == buffer.name)
+            {
+                saw_binding = true;
+                if !matches!(graph.kind, GraphKind::Vision | GraphKind::AudioEncode) {
+                    media_only = false;
+                    break;
+                }
+            }
+        }
+        if saw_binding && media_only {
+            direct_names.insert(buffer.name.as_str());
+        }
+    }
+    if direct_names.is_empty() {
+        return PinnedInputLayout {
+            frame_bytes: manifest.input_frame_bytes,
+            compacted: None,
+        };
+    }
+    let mut bound_names = std::collections::HashSet::new();
+    for graph in &manifest.graphs {
+        for binding in &graph.input_bindings {
+            if !direct_names.contains(binding.buffer_name.as_str()) {
+                bound_names.insert(binding.buffer_name.as_str());
+            }
+        }
+    }
+    let mut compacted = std::collections::HashMap::with_capacity(bound_names.len());
+    let mut cursor = 0usize;
+    for buffer in &manifest.buffers {
+        if bound_names.contains(buffer.name.as_str()) {
+            cursor = (cursor + 7) & !7;
+            compacted.insert(buffer.name.clone(), cursor);
+            cursor += buffer.nbytes;
+        }
+    }
+    let frame_bytes = ((cursor + 7) & !7).max(8).min(manifest.input_frame_bytes);
+    PinnedInputLayout {
+        frame_bytes,
+        compacted: Some(compacted),
+    }
+}
+
 /// Thread-bound executor over one borrowed prepared model and its CUDA context.
 pub struct GraphExecutor {
     manifest: ExecutionManifest,
+    pinned_layout: PinnedInputLayout,
     output_readbacks: Vec<Vec<ResolvedOutputReadback>>,
     video_encodes: Vec<Vec<ResolvedVideoEncode>>,
     pub(super) copy_logprobs: bool,
@@ -1685,6 +1765,7 @@ impl GraphExecutor {
             _ => None,
         };
         let queued_sm_uploads = queued_copy.is_some();
+        let pinned_layout = build_pinned_input_layout(&manifest, queued_sm_uploads);
         let defer_readback = wddm_policy.defer_readback;
         let serialize_offload_frames = wddm_policy.serialize_offload_frames;
         let records = manifest.buffer("completion_records")?;
@@ -1694,11 +1775,11 @@ impl GraphExecutor {
             let index = frame_index;
             frame_index += 1;
             let (input, mapped_input) = if queued_sm_uploads {
-                let input = model.mapped_host_buffer(manifest.input_frame_bytes)?;
+                let input = model.mapped_host_buffer(pinned_layout.frame_bytes)?;
                 let address = model.mapped_address(&input)?;
                 (input, address)
             } else {
-                (model.host_buffer(manifest.input_frame_bytes)?, 0)
+                (model.host_buffer(pinned_layout.frame_bytes)?, 0)
             };
             Ok(Frame {
                 input,
@@ -1814,6 +1895,7 @@ impl GraphExecutor {
             .transpose()?;
         Ok(Self {
             manifest,
+            pinned_layout,
             output_readbacks,
             video_encodes,
             copy_logprobs: rank_zero,
@@ -2611,10 +2693,15 @@ impl GraphExecutor {
                 }
             }
             let frame = &mut resources.frames[0];
-            resolved.stage(frame.input.bytes_mut(), 0, fill_seq as i64);
+            resolved.stage_for_layout(
+                frame.input.bytes_mut(),
+                0,
+                fill_seq as i64,
+                &self.pinned_layout,
+            );
             resources.input_copies.submit(
                 frame.input.address(),
-                resolved.copies(),
+                resolved.pinned_copies(&self.pinned_layout),
                 |dst, src, sizes| {
                     // SAFETY: Destinations are disjoint and retained until `frame.produced` completes.
                     unsafe { resources.model.copy_batch(dst, src, sizes) }
@@ -2710,7 +2797,12 @@ impl GraphExecutor {
         let queued = resources.frames.iter().any(|frame| frame.pending.is_some());
         let frame = &mut resources.frames[index];
         let dispatched = Instant::now();
-        resolved.stage(frame.input.bytes_mut(), index as i32, fence.0 as i64);
+        resolved.stage_for_layout(
+            frame.input.bytes_mut(),
+            index as i32,
+            fence.0 as i64,
+            &self.pinned_layout,
+        );
         let logprobs = if self.copy_logprobs { resolved.logprobs } else { 0 };
         let logprob_width = resolved.logprob_width;
         let logprob_token_ids = if self.copy_logprobs {
@@ -2762,10 +2854,23 @@ impl GraphExecutor {
                     }
                 }
             } else {
-                resources.input_copies.submit(frame.input.address(), resolved.copies(), |dst, src, sizes| {
-                    // SAFETY: Destinations are disjoint; CUDA consumes the descriptor slices on submission.
-                    unsafe { resources.model.copy_batch(dst, src, sizes) }
-                })?;
+                resources.input_copies.submit(
+                    frame.input.address(),
+                    resolved.pinned_copies(&self.pinned_layout),
+                    |dst, src, sizes| {
+                        // SAFETY: Destinations are disjoint; CUDA consumes the descriptor slices on submission.
+                        unsafe { resources.model.copy_batch(dst, src, sizes) }
+                    },
+                )?;
+                for (device_address, bytes) in resolved.direct_uploads(&self.pinned_layout) {
+                    // SAFETY: `cuMemcpyHtoDAsync_v2` from pageable host memory finishes reading
+                    // `bytes` before returning while ordering the write on `resources.model`.
+                    unsafe {
+                        resources
+                            .model
+                            .upload_pageable_async(device_address, bytes)?;
+                    }
+                }
             }
             resources.model.record(&frame.started)?;
             if crate::engram::consumes(graph.kind) {
@@ -3683,6 +3788,77 @@ impl ResolvedUploads<'_, '_, '_> {
             .iter()
             .copied()
             .chain([self.frame_index, self.submission_sequence])
+    }
+
+    fn stage_for_layout(
+        &self,
+        frame: &mut [u8],
+        index: i32,
+        sequence: i64,
+        layout: &PinnedInputLayout,
+    ) {
+        let Some(compacted) = &layout.compacted else {
+            self.stage(frame, index, sequence);
+            return;
+        };
+        for (upload, binding) in self.uploads.iter().zip(self.bindings) {
+            if let Some(&base) = compacted.get(upload.buffer) {
+                let start = base + upload.offset;
+                frame[start..start + binding.nbytes].copy_from_slice(upload.bytes);
+            }
+        }
+        let fi_start = compacted["frame_index"];
+        frame[fi_start..fi_start + self.frame_index.nbytes]
+            .copy_from_slice(index.to_le_bytes().as_slice());
+        let seq_start = compacted["submission_sequence"];
+        frame[seq_start..seq_start + self.submission_sequence.nbytes]
+            .copy_from_slice(sequence.to_le_bytes().as_slice());
+    }
+
+    fn pinned_copies<'a>(
+        &'a self,
+        layout: &'a PinnedInputLayout,
+    ) -> impl Iterator<Item = ResolvedUpload> + 'a {
+        let compacted = layout.compacted.as_ref();
+        let reserved = match compacted {
+            Some(map) => [
+                ResolvedUpload {
+                    host_offset: map["frame_index"],
+                    ..self.frame_index
+                },
+                ResolvedUpload {
+                    host_offset: map["submission_sequence"],
+                    ..self.submission_sequence
+                },
+            ],
+            None => [self.frame_index, self.submission_sequence],
+        };
+        self.uploads
+            .iter()
+            .zip(self.bindings)
+            .filter_map(move |(upload, binding)| match compacted {
+                None => Some(*binding),
+                Some(map) => map.get(upload.buffer).map(|&base| ResolvedUpload {
+                    host_offset: base + upload.offset,
+                    device_address: binding.device_address,
+                    nbytes: binding.nbytes,
+                }),
+            })
+            .chain(reserved)
+    }
+
+    fn direct_uploads<'a>(
+        &'a self,
+        layout: &'a PinnedInputLayout,
+    ) -> impl Iterator<Item = (usize, &'a [u8])> + 'a {
+        let compacted = layout.compacted.as_ref();
+        self.uploads
+            .iter()
+            .zip(self.bindings)
+            .filter_map(move |(upload, binding)| {
+                let map = compacted?;
+                (!map.contains_key(upload.buffer)).then_some((binding.device_address, upload.bytes))
+            })
     }
 }
 
@@ -6620,4 +6796,111 @@ mod confidence_tests {
             driver.check("cuCtxDestroy_v2", (driver.context_destroy)(context));
         }
     }
+}
+
+#[test]
+fn pinned_input_layout_bypasses_large_vision_pixels_and_compacts_pinned_ring() {
+    use super::{BufferDescriptor, GraphDescriptor, InputBinding, SamplingMode};
+
+    let mut manifest = super::tests::manifest();
+    // Add a 12 MiB vision_pixel_values buffer in the MIDDLE of input_frame_bytes,
+    // followed by a small vision metadata buffer, bound only by a Vision graph.
+    let pixel_nbytes = 2048 * 1536 * 4;
+    let meta_nbytes = 32 * 1024;
+    let max_end = manifest
+        .buffers
+        .iter()
+        .map(|b| b.address + b.nbytes)
+        .max()
+        .unwrap_or(0x1000);
+    let pixel_addr = (max_end + 4095) & !4095;
+    let meta_addr = (pixel_addr + pixel_nbytes + 4095) & !4095;
+    let base_frame_bytes = manifest.input_frame_bytes;
+    let pixel_offset = base_frame_bytes;
+    let meta_offset = pixel_offset + pixel_nbytes;
+    manifest.buffers.push(BufferDescriptor {
+        name: "vision_pixel_values".into(),
+        address: pixel_addr,
+        nbytes: pixel_nbytes,
+        dtype: Dtype::Float32,
+        shape: vec![2048, 1536],
+        strides: vec![1536, 1],
+    });
+    manifest.buffers.push(BufferDescriptor {
+        name: "vision_position_ids".into(),
+        address: meta_addr,
+        nbytes: meta_nbytes,
+        dtype: Dtype::Int64,
+        shape: vec![2048, 2],
+        strides: vec![2, 1],
+    });
+    let mut vision_bindings = vec![
+        manifest.graphs[0].input_bindings[0].clone(),
+        manifest.graphs[0].input_bindings[1].clone(),
+    ];
+    vision_bindings.push(InputBinding {
+        buffer_name: "vision_pixel_values".into(),
+        host_offset: pixel_offset,
+        nbytes: pixel_nbytes,
+    });
+    vision_bindings.push(InputBinding {
+        buffer_name: "vision_position_ids".into(),
+        host_offset: meta_offset,
+        nbytes: meta_nbytes,
+    });
+    manifest.graphs.push(GraphDescriptor {
+        name: "vision2048".into(),
+        kind: GraphKind::Vision,
+        sampling_mode: SamplingMode::General,
+        handle: manifest.graphs[0].handle + 0x100,
+        batch_capacity: 1,
+        token_capacity: 2048,
+        draft_tokens: 0,
+        confidence_width: 0,
+        packed_token_capacity: 0,
+        prefill_capacity: 0,
+        grammar_delivery: false,
+        estimated_duration_ns: 0,
+        input_bindings: vision_bindings,
+        output_bindings: Vec::new(),
+        tuned_bindings: Vec::new(),
+    });
+    manifest.input_frame_bytes = meta_offset + meta_nbytes;
+
+    // 1. Standard Linux path compacts out the 12 MiB pixel buffer.
+    let layout = build_pinned_input_layout(&manifest, false);
+    assert!(layout.compacted.is_some());
+    assert!(layout.frame_bytes < 1 << 20, "expected <1 MiB pinned frame, got {}", layout.frame_bytes);
+    let map = layout.compacted.as_ref().unwrap();
+    assert!(!map.contains_key("vision_pixel_values"));
+    assert!(map.contains_key("vision_position_ids"));
+    assert!(map.contains_key("frame_index"));
+    assert!(map.contains_key("submission_sequence"));
+
+    // 2. WDDM queued_sm_uploads preserves full mapped frame.
+    let wddm = build_pinned_input_layout(&manifest, true);
+    assert!(wddm.compacted.is_none());
+    assert_eq!(wddm.frame_bytes, manifest.input_frame_bytes);
+
+    // 3. ResolvedUploads stages only pinned metadata + reserved inputs and routes pixels to direct_uploads.
+    let pixel_bytes = vec![0x5Au8; 64];
+    let meta_bytes = vec![0xA5u8; 16];
+    let uploads = [
+        Upload { buffer: "vision_pixel_values", offset: 128, bytes: &pixel_bytes },
+        Upload { buffer: "vision_position_ids", offset: 8, bytes: &meta_bytes },
+    ];
+    let mut storage = Vec::new();
+    let vision_graph_index = manifest.graphs.len() - 1;
+    let resolved = validate_uploads(&manifest, vision_graph_index, &uploads, &mut storage).unwrap();
+    let mut frame_buf = vec![0u8; layout.frame_bytes];
+    resolved.stage_for_layout(&mut frame_buf, 1, 99, &layout);
+    let meta_start = map["vision_position_ids"] + 8;
+    assert_eq!(&frame_buf[meta_start..meta_start + 16], &meta_bytes[..]);
+    let pinned: Vec<_> = resolved.pinned_copies(&layout).collect();
+    assert_eq!(pinned.len(), 3); // vision_position_ids + frame_index + submission_sequence
+    assert!(pinned.iter().all(|c| c.host_offset + c.nbytes <= layout.frame_bytes));
+    let direct: Vec<_> = resolved.direct_uploads(&layout).collect();
+    assert_eq!(direct.len(), 1);
+    assert_eq!(direct[0].0, pixel_addr + 128);
+    assert_eq!(direct[0].1, &pixel_bytes[..]);
 }

@@ -1263,6 +1263,25 @@ impl Stream {
         })
     }
 
+    /// Copy a pageable host slice into `device` in stream order.
+    ///
+    /// Per CUDA Driver API semantics for `cuMemcpyHtoDAsync_v2` with pageable
+    /// (non-pinned) host memory, the driver finishes reading `src` before
+    /// returning while ordering the device write on `self`.
+    pub(crate) unsafe fn upload_pageable_async(&self, device: usize, src: &[u8]) -> Result<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        self.driver.check("cuMemcpyHtoDAsync_v2", unsafe {
+            (self.driver.upload)(
+                device as u64,
+                src.as_ptr().cast::<c_void>(),
+                src.len(),
+                self.handle as Handle,
+            )
+        })
+    }
+
     /// The pinned destination is not read or reused until this stream passes the transfer.
     pub(crate) unsafe fn download(
         &self,
