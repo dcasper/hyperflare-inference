@@ -4913,6 +4913,16 @@ impl NativeModel {
         let (rows, pages) = agree.caches((local_rows, local_pages))?;
         let local_device_pages = host_kv_plan.device_pages.min(pages);
         let cluster_device_pages = agree.device_pages(local_device_pages)?.min(pages);
+        let rows = if !zero_kv && !stateless {
+            // Re-clamp aliased snapshot rows to the agreed KV page count on every rank so
+            // asymmetric PP ranks (larger row_bytes / page_bytes than rank zero) never
+            // exceed their local KV backing when another rank constrains `pages`.
+            let fit_rows = execution
+                .saturating_add(snapshot_rows_for_pages(cores, execution, pages)?);
+            agree.caches((rows.min(fit_rows), pages))?.0
+        } else {
+            rows
+        };
         let limiting = if let Some(host_limit) =
             host_kv_plan.limiting.filter(|_| local_device_pages < pages)
         {
