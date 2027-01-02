@@ -157,7 +157,7 @@ class CoreStorage:
                 self.EXTERNAL_FLOOR = 0x900000000
                 self.DEVICE_BASE = 0x0c00000000
                 self.RESERVATION_BYTES = 48 << 30
-        self._persistent_total_bytes = min(properties.total_memory, (self.RESERVATION_BYTES // 2) - (640 << 20) if self.RESERVATION_BYTES <= (16 << 30) else max(self.RESERVATION_BYTES // 4, self.RESERVATION_BYTES // 2 - (1 << 30)))
+        self._persistent_total_bytes = min(properties.total_memory, (self.RESERVATION_BYTES // 2) - (576 << 20) if self.RESERVATION_BYTES <= (16 << 30) else max(self.RESERVATION_BYTES // 4, self.RESERVATION_BYTES // 2 - (1 << 30)))
         self._retention_scope = False
         self._retention_pool = None
         self._warmup_pool = None

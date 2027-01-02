@@ -318,8 +318,12 @@ pub fn input_staging_bytes(
             .iter()
             .filter(|binding| binding.source == ValueSource::ImageTensor)
         {
-            let input =
-                buffer_bytes(&binding.buffer).ok_or("prepared image input buffer is absent")?;
+            let Some(input) = buffer_bytes(&binding.buffer) else {
+                if binding.buffer == "vision_pixel_values" {
+                    continue;
+                }
+                return Err("prepared image input buffer is absent".into());
+            };
             bytes = bytes
                 .checked_add(input)
                 .ok_or("prepared image input extent overflows")?;

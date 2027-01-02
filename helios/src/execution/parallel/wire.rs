@@ -495,7 +495,7 @@ pub(super) fn encode_pipe_fill(
         let index = manifest
             .buffers
             .iter()
-            .filter(|b| !is_rank_local_cache_buffer(&b.name))
+            .filter(|b| is_shared_wire_buffer(&b.name))
             .position(|b| b.name == upload.buffer)
             .ok_or_else(|| invalid("pipespec fill upload buffer is absent"))?;
         number(&mut packet, index);
@@ -521,7 +521,7 @@ pub(super) fn decode_pipe_fill(
     let shared: Vec<&str> = manifest
         .buffers
         .iter()
-        .filter(|b| !is_rank_local_cache_buffer(&b.name))
+        .filter(|b| is_shared_wire_buffer(&b.name))
         .map(|b| b.name.as_str())
         .collect();
     let mut owned = Vec::with_capacity(count);
@@ -841,18 +841,123 @@ fn is_rank_local_cache_buffer(name: &str) -> bool {
     name.starts_with("cache.")
 }
 
+/// Large input buffers that only the entry rank of a pipeline-parallel stage owns on GPU.
+pub(super) fn is_rank_local_input_buffer(name: &str) -> bool {
+    name == "vision_pixel_values"
+}
+
+fn is_shared_wire_buffer(name: &str) -> bool {
+    !is_rank_local_cache_buffer(name) && !is_rank_local_input_buffer(name)
+}
+
+const RANK_LOCAL_INPUTS_MAGIC: usize = 0x524c_494e_5055_5431;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RankLocalInput {
+    pub name: String,
+    pub wire_index: usize,
+    pub dtype_size: usize,
+    pub nbytes: usize,
+}
+
+pub(super) fn encode_rank_local_inputs(manifest: &ExecutionManifest) -> Vec<u8> {
+    let locals: Vec<_> = manifest
+        .buffers
+        .iter()
+        .filter(|b| is_rank_local_input_buffer(&b.name))
+        .collect();
+    if locals.is_empty() {
+        return Vec::new();
+    }
+    let mut bytes = Vec::new();
+    number(&mut bytes, RANK_LOCAL_INPUTS_MAGIC);
+    number(&mut bytes, locals.len());
+    for buffer in locals {
+        string(&mut bytes, &buffer.name);
+        number(&mut bytes, buffer.dtype.size());
+        number(&mut bytes, buffer.nbytes);
+    }
+    bytes
+}
+
+pub(super) fn decode_rank_local_inputs(
+    manifest: &ExecutionManifest,
+    tail: &[u8],
+) -> Result<Vec<RankLocalInput>> {
+    if tail.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut reader = Reader(tail);
+    if reader.number()? != RANK_LOCAL_INPUTS_MAGIC {
+        return Err(invalid("invalid rank-local input descriptor header"));
+    }
+    let count = reader.number()?;
+    if count == 0 || count > 16 {
+        return Err(invalid("invalid rank-local input descriptor count"));
+    }
+    let shared_count = manifest
+        .buffers
+        .iter()
+        .filter(|b| is_shared_wire_buffer(&b.name))
+        .count();
+    let mut out = Vec::with_capacity(count);
+    for idx in 0..count {
+        let name_len = reader.number()?;
+        if name_len == 0 || name_len > 256 {
+            return Err(invalid("invalid rank-local input buffer name length"));
+        }
+        let name = std::str::from_utf8(reader.bytes(name_len)?)
+            .map_err(|_| invalid("invalid UTF-8 in rank-local input buffer name"))?
+            .to_owned();
+        if !is_rank_local_input_buffer(&name)
+            || out.iter().any(|existing: &RankLocalInput| existing.name == name)
+        {
+            return Err(invalid("unexpected or duplicate rank-local input buffer"));
+        }
+        let dtype_size = reader.number()?;
+        let nbytes = reader.number()?;
+        if dtype_size == 0 || nbytes == 0 || !nbytes.is_multiple_of(dtype_size) {
+            return Err(invalid("invalid rank-local input buffer extent or alignment"));
+        }
+        out.push(RankLocalInput {
+            name,
+            wire_index: shared_count + idx,
+            dtype_size,
+            nbytes,
+        });
+    }
+    reader.end()?;
+    Ok(out)
+}
+
 pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
     let mut bytes = Vec::new();
     let shared_buffers = manifest
         .buffers
         .iter()
-        .filter(|b| !is_rank_local_cache_buffer(&b.name))
+        .filter(|b| is_shared_wire_buffer(&b.name))
         .count();
+    let rank_local_input_bytes: usize = manifest
+        .buffers
+        .iter()
+        .filter(|b| is_rank_local_input_buffer(&b.name))
+        .filter(|b| {
+            manifest.graphs.iter().any(|g| {
+                g.input_bindings
+                    .iter()
+                    .any(|binding| binding.buffer_name == b.name)
+            })
+        })
+        .map(|b| (b.nbytes + 7) & !7)
+        .sum();
+    let shared_input_frame_bytes = manifest
+        .input_frame_bytes
+        .saturating_sub(rank_local_input_bytes);
     for value in [
         17,
         manifest.completion_token_capacity,
         manifest.max_active,
-        manifest.input_frame_bytes,
+        shared_input_frame_bytes,
         shared_buffers,
         manifest.graphs.len(),
     ] {
@@ -861,7 +966,7 @@ pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
     for buffer in manifest
         .buffers
         .iter()
-        .filter(|b| !is_rank_local_cache_buffer(&b.name))
+        .filter(|b| is_shared_wire_buffer(&b.name))
     {
         string(&mut bytes, &buffer.name);
         string(&mut bytes, &format!("{:?}", buffer.dtype));
@@ -879,6 +984,11 @@ pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
         }
     }
     for graph in &manifest.graphs {
+        let shared_input_count = graph
+            .input_bindings
+            .iter()
+            .filter(|binding| !is_rank_local_input_buffer(&binding.buffer_name))
+            .count();
         string(&mut bytes, &graph.name);
         string(
             &mut bytes,
@@ -891,7 +1001,7 @@ pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
             graph.packed_token_capacity,
             graph.prefill_capacity,
             usize::from(graph.grammar_delivery),
-            graph.input_bindings.len(),
+            shared_input_count,
         ] {
             number(&mut bytes, value);
         }
@@ -908,7 +1018,11 @@ pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
             string(&mut bytes, &binding.buffer);
             string(&mut bytes, &binding.tuning_graph);
         }
-        for binding in &graph.input_bindings {
+        for binding in graph
+            .input_bindings
+            .iter()
+            .filter(|binding| !is_rank_local_input_buffer(&binding.buffer_name))
+        {
             string(&mut bytes, &binding.buffer_name);
             number(&mut bytes, binding.host_offset);
             number(&mut bytes, binding.nbytes);
@@ -972,6 +1086,33 @@ pub(super) fn prepare_with_grammar_into(
     blocks_following: bool,
     grammar_dma_rows: usize,
     uploads: &[Upload<'_>],
+    send: impl FnMut(u8, &[u8]) -> Result<()>,
+) -> Result<()> {
+    prepare_with_grammar_for_peer_into(
+        packet,
+        manifest,
+        &[],
+        fence,
+        graph,
+        requires_empty_queue,
+        blocks_following,
+        grammar_dma_rows,
+        uploads,
+        send,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_with_grammar_for_peer_into(
+    packet: &mut Vec<u8>,
+    manifest: &ExecutionManifest,
+    peer_local_inputs: &[RankLocalInput],
+    fence: Fence,
+    graph: usize,
+    requires_empty_queue: bool,
+    blocks_following: bool,
+    grammar_dma_rows: usize,
+    uploads: &[Upload<'_>],
     mut send: impl FnMut(u8, &[u8]) -> Result<()>,
 ) -> Result<()> {
     let has_grammar = manifest.grammar_delivery.is_some();
@@ -979,6 +1120,10 @@ pub(super) fn prepare_with_grammar_into(
     let count_offset = header_bytes - 8;
     let capacity = uploads
         .iter()
+        .filter(|upload| {
+            !is_rank_local_input_buffer(upload.buffer)
+                || peer_local_inputs.iter().any(|l| l.name == upload.buffer)
+        })
         .fold(header_bytes, |size, upload| {
             size.saturating_add(24).saturating_add(upload.bytes.len())
         })
@@ -1002,14 +1147,21 @@ pub(super) fn prepare_with_grammar_into(
         Ok(())
     };
     for upload in uploads {
-        let (index, buf_desc) = manifest
-            .buffers
-            .iter()
-            .filter(|buffer| !is_rank_local_cache_buffer(&buffer.name))
-            .enumerate()
-            .find(|(_, buffer)| buffer.name == upload.buffer)
-            .ok_or_else(|| invalid("rank upload buffer is absent"))?;
-        let alignment = buf_desc.dtype.size();
+        let (index, alignment) = if is_rank_local_input_buffer(upload.buffer) {
+            let Some(local) = peer_local_inputs.iter().find(|l| l.name == upload.buffer) else {
+                continue;
+            };
+            (local.wire_index, local.dtype_size)
+        } else {
+            let (idx, buf_desc) = manifest
+                .buffers
+                .iter()
+                .filter(|buffer| is_shared_wire_buffer(&buffer.name))
+                .enumerate()
+                .find(|(_, buffer)| buffer.name == upload.buffer)
+                .ok_or_else(|| invalid("rank upload buffer is absent"))?;
+            (idx, buf_desc.dtype.size())
+        };
         let mut offset = upload.offset;
         let mut bytes = upload.bytes;
         while !bytes.is_empty() {
@@ -1178,7 +1330,13 @@ pub(super) fn uploads(
         let buffer = manifest
             .buffers
             .iter()
-            .filter(|b| !is_rank_local_cache_buffer(&b.name))
+            .filter(|b| is_shared_wire_buffer(&b.name))
+            .chain(
+                manifest
+                    .buffers
+                    .iter()
+                    .filter(|b| is_rank_local_input_buffer(&b.name)),
+            )
             .nth(target_idx)
             .ok_or_else(|| invalid("rank upload buffer index out of range"))?;
         let offset = data.number()?;

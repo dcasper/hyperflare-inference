@@ -1458,7 +1458,7 @@ mod coordinator_tests {
             local,
             peers: peer_streams
                 .into_iter()
-                .map(|stream| Peer { channel: Channel::new(stream).unwrap() })
+                .map(|stream| Peer { channel: Channel::new(stream).unwrap(), local_inputs: Vec::new() })
                 .collect(),
             pending: VecDeque::with_capacity(2),
             migration: None,
@@ -3905,6 +3905,7 @@ mod coordinator_tests {
         });
         let mut peers = vec![Peer {
             channel: Channel::new(coord_stream).unwrap(),
+            local_inputs: Vec::new(),
         }];
         let result = drain_peers_on_close(&mut peers, None);
         assert!(
@@ -7013,4 +7014,98 @@ mod handoff_perf_tests {
         );
     }
 
+}
+
+#[test]
+fn rank_local_vision_pixel_values_matches_layout_and_routes_only_to_owner() {
+    use crate::execution::{BufferDescriptor, InputBinding};
+
+    let r0 = super::super::tests::manifest();
+    let mut r1 = r0.clone();
+    let pixel_nbytes = 64 * 1536 * 4;
+    let max_end = r1
+        .buffers
+        .iter()
+        .map(|b| b.address + b.nbytes)
+        .max()
+        .unwrap_or(0x1000);
+    let pixel_addr = (max_end + 4095) & !4095;
+    let pixel_host_offset = r1.input_frame_bytes;
+    r1.buffers.push(BufferDescriptor {
+        name: "vision_pixel_values".into(),
+        address: pixel_addr,
+        nbytes: pixel_nbytes,
+        dtype: Dtype::Float32,
+        shape: vec![64, 1536],
+        strides: vec![1536, 1],
+    });
+    r1.graphs[0].input_bindings.push(InputBinding {
+        buffer_name: "vision_pixel_values".into(),
+        host_offset: pixel_host_offset,
+        nbytes: pixel_nbytes,
+    });
+    r1.input_frame_bytes += pixel_nbytes;
+
+    assert_eq!(wire::layout(&r0), wire::layout(&r1));
+
+    assert!(wire::encode_rank_local_inputs(&r0).is_empty());
+    let encoded = wire::encode_rank_local_inputs(&r1);
+    assert!(!encoded.is_empty());
+    let decoded = wire::decode_rank_local_inputs(&r0, &encoded).unwrap();
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decoded[0].name, "vision_pixel_values");
+    assert_eq!(decoded[0].dtype_size, 4);
+    assert_eq!(decoded[0].nbytes, pixel_nbytes);
+    assert!(wire::decode_rank_local_inputs(&r0, &[1, 2, 3, 4]).is_err());
+
+    let pixel_payload = vec![0x42u8; 256];
+    let uploads = [Upload {
+        buffer: "vision_pixel_values",
+        offset: 0,
+        bytes: &pixel_payload,
+    }];
+    let (tx1, rx1) = crate::execution::rank_stream::test_pair().unwrap();
+    let mut ch1_tx = Channel::new(tx1).unwrap();
+    let mut ch1_rx = Channel::new(rx1).unwrap();
+    let mut pkt = Vec::new();
+    wire::prepare_with_grammar_for_peer_into(
+        &mut pkt,
+        &r0,
+        &decoded,
+        Fence(7),
+        0,
+        false,
+        false,
+        0,
+        &uploads,
+        |tag, bytes| ch1_tx.send(tag, bytes),
+    )
+    .unwrap();
+    let bytes1 = ch1_rx.receive(PREPARE).unwrap();
+    let (_, _, _, _, _, recv1) =
+        wire::receive_prepare_with_grammar(&mut ch1_rx, &r1, PREPARE, bytes1).unwrap();
+    assert_eq!(recv1.len(), 1);
+    assert_eq!(recv1[0].buffer, "vision_pixel_values");
+    assert_eq!(recv1[0].bytes, pixel_payload);
+
+    let (tx2, rx2) = crate::execution::rank_stream::test_pair().unwrap();
+    let mut ch2_tx = Channel::new(tx2).unwrap();
+    let mut ch2_rx = Channel::new(rx2).unwrap();
+    wire::prepare_with_grammar_for_peer_into(
+        &mut pkt,
+        &r0,
+        &[],
+        Fence(7),
+        0,
+        false,
+        false,
+        0,
+        &uploads,
+        |tag, bytes| ch2_tx.send(tag, bytes),
+    )
+    .unwrap();
+    let bytes2 = ch2_rx.receive(PREPARE).unwrap();
+    let (_, _, _, _, _, recv2) =
+        wire::receive_prepare_with_grammar(&mut ch2_rx, &r0, PREPARE, bytes2).unwrap();
+    assert!(recv2.is_empty());
 }

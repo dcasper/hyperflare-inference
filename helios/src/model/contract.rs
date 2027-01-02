@@ -1716,11 +1716,15 @@ impl PreparedContract {
             let mut graph_parameters = std::collections::HashSet::new();
             let mut destinations = std::collections::HashSet::new();
             for input in &graph.inputs {
+                let rank_local_vision_pixels = descriptor.kind == GraphKind::Vision
+                    && input.source == ValueSource::ImageTensor
+                    && input.buffer == "vision_pixel_values";
                 if !destinations.insert(&input.buffer)
-                    || !descriptor
-                        .input_bindings
-                        .iter()
-                        .any(|b| b.buffer_name == input.buffer)
+                    || (!rank_local_vision_pixels
+                        && !descriptor
+                            .input_bindings
+                            .iter()
+                            .any(|b| b.buffer_name == input.buffer))
                 {
                     return Err("semantic input must have one graph transport binding".into());
                 }
@@ -1768,6 +1772,15 @@ impl PreparedContract {
                             "language_index requires non-empty frontend.speech.languages or frontend.transcription.languages".into(),
                         );
                     }
+                }
+                if rank_local_vision_pixels && manifest.buffer(&input.buffer).is_err() {
+                    if input.indexing != InputIndexing::Scalar
+                        || input.tensor.is_empty()
+                        || !input.parameter.is_empty()
+                    {
+                        return Err("invalid rank-local vision pixel input binding".into());
+                    }
+                    continue;
                 }
                 let buffer = manifest.buffer(&input.buffer)?;
                 if input.source == ValueSource::SharedPrefixLength {

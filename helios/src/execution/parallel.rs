@@ -124,6 +124,7 @@ fn finish_undrained_migration_exit(root_error: Error, drain_result: Result<()>) 
 
 struct Peer {
     channel: Channel,
+    local_inputs: Vec<wire::RankLocalInput>,
 }
 
 /// Suppress a relay only when its recipient supplied all of the progress.
@@ -610,13 +611,18 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             let mut channel = Channel::new(socket)?;
             let hello = channel.receive(HELLO)?;
             let mut reader = Reader(&hello);
-            if reader.number()? != index + 1 || reader.number()? != world || reader.0 != expected {
+            if reader.number()? != index + 1
+                || reader.number()? != world
+                || !reader.0.starts_with(&expected)
+            {
                 return Err(invalid(
                     "tensor-parallel rank identity, protocol version, graph I/O schema, or cache ownership layout differs",
                 ));
             }
+            let local_inputs = wire::decode_rank_local_inputs(&manifest, &reader.0[expected.len()..])?;
             peers.push(Peer {
                 channel,
+                local_inputs,
             });
         }
         // SAFETY: The caller retains all rank-local prepared resources through drain.
@@ -1139,9 +1145,77 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             }
             self.rollover_collectives()?;
         }
+        let has_rank_local_upload = uploads
+            .iter()
+            .any(|upload| wire::is_rank_local_input_buffer(upload.buffer));
+        let local_uploads_vec: Vec<Upload<'_>>;
+        let local_uploads: &[Upload<'_>] = if has_rank_local_upload {
+            let local_manifest = self.local.manifest();
+            for upload in uploads
+                .iter()
+                .filter(|u| wire::is_rank_local_input_buffer(u.buffer))
+            {
+                let mut owned_somewhere = false;
+                if let Ok(buf) = local_manifest.buffer(upload.buffer) {
+                    owned_somewhere = true;
+                    if upload.bytes.is_empty()
+                        || !upload.offset.is_multiple_of(buf.dtype.size())
+                        || !upload.bytes.len().is_multiple_of(buf.dtype.size())
+                        || upload
+                            .offset
+                            .checked_add(upload.bytes.len())
+                            .is_none_or(|end| end > buf.nbytes)
+                    {
+                        return Err(Error::execution(
+                            crate::ExecutionError::Upload,
+                            format!("unaligned or out-of-range upload: {}", upload.buffer),
+                        ));
+                    }
+                }
+                for peer in &self.peers {
+                    if let Some(buf) = peer.local_inputs.iter().find(|l| l.name == upload.buffer) {
+                        owned_somewhere = true;
+                        if upload.bytes.is_empty()
+                            || !upload.offset.is_multiple_of(buf.dtype_size)
+                            || !upload.bytes.len().is_multiple_of(buf.dtype_size)
+                            || upload
+                                .offset
+                                .checked_add(upload.bytes.len())
+                                .is_none_or(|end| end > buf.nbytes)
+                        {
+                            return Err(Error::execution(
+                                crate::ExecutionError::Upload,
+                                format!("unaligned or out-of-range upload: {}", upload.buffer),
+                            ));
+                        }
+                    }
+                }
+                if !owned_somewhere {
+                    return Err(Error::execution(
+                        crate::ExecutionError::Upload,
+                        format!("rank-local upload buffer is unowned by any rank: {}", upload.buffer),
+                    ));
+                }
+            }
+            local_uploads_vec = uploads
+                .iter()
+                .filter(|upload| {
+                    !wire::is_rank_local_input_buffer(upload.buffer)
+                        || local_manifest.buffer(upload.buffer).is_ok()
+                })
+                .map(|upload| Upload {
+                    buffer: upload.buffer,
+                    offset: upload.offset,
+                    bytes: upload.bytes,
+                })
+                .collect();
+            &local_uploads_vec
+        } else {
+            uploads
+        };
         let Some(fence) = (match self.local.validate_submission_step(
             graph,
-            uploads,
+            local_uploads,
             requires_empty_queue,
             blocks_following,
         ) {
@@ -1205,7 +1279,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             progress: FrameProgress::new(self.watchdog_state.graph_now()),
             committed: false,
             queued,
-            uploads: uploads
+            uploads: local_uploads
                 .iter()
                 .map(|u| OwnedUpload {
                     buffer: u.buffer.to_owned(),
@@ -1215,24 +1289,46 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 .collect(),
             ready: vec![false; self.peers.len()],
             completions: (0..=self.peers.len()).map(|_| None).collect(),
-            peer_results: (0..self.peers.len()).map(|_| PeerResult::default()).collect(),
+            peer_results: (0..=self.peers.len()).map(|_| PeerResult::default()).collect(),
         });
-        let result = wire::prepare_with_grammar_into(
-            &mut self.prepare_buf,
-            self.local.manifest(),
-            fence,
-            graph,
-            requires_empty_queue,
-            blocks_following,
-            grammar_dma_rows,
-            uploads,
-            |tag, bytes| {
-                for peer in &mut self.peers {
-                    peer.channel.send(tag, bytes)?;
+        let result = if has_rank_local_upload {
+            let mut send_result = Ok(());
+            for peer in &mut self.peers {
+                if let Err(error) = wire::prepare_with_grammar_for_peer_into(
+                    &mut self.prepare_buf,
+                    self.local.manifest(),
+                    &peer.local_inputs,
+                    fence,
+                    graph,
+                    requires_empty_queue,
+                    blocks_following,
+                    grammar_dma_rows,
+                    uploads,
+                    |tag, bytes| peer.channel.send(tag, bytes),
+                ) {
+                    send_result = Err(error);
+                    break;
                 }
-                Ok(())
-            },
-        );
+            }
+            send_result
+        } else {
+            wire::prepare_with_grammar_into(
+                &mut self.prepare_buf,
+                self.local.manifest(),
+                fence,
+                graph,
+                requires_empty_queue,
+                blocks_following,
+                grammar_dma_rows,
+                uploads,
+                |tag, bytes| {
+                    for peer in &mut self.peers {
+                        peer.channel.send(tag, bytes)?;
+                    }
+                    Ok(())
+                },
+            )
+        };
         if let Err(error) = result {
             if graph_grammar_delivery
                 && let Some(gd) = &self.local.manifest().grammar_delivery
@@ -3676,6 +3772,7 @@ fn serve_rank_with_controller<E: ParallelRankEngine>(
             number(&mut hello, rank);
             number(&mut hello, world);
             hello.extend(layout(executor.manifest()));
+            hello.extend(wire::encode_rank_local_inputs(executor.manifest()));
             channel.send(HELLO, &hello)?;
             for index in executor.manifest().referenced_tuning_graphs() {
                 let Some(bytes) = startup_message(&mut channel, &mut executor, TUNE)? else { return Ok(()); };

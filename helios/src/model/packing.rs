@@ -73,49 +73,74 @@ impl Inputs {
                     .inputs
                     .iter()
                     .map(|binding| {
-                        let buffer = manifest.buffer(&binding.buffer)?;
-                        let elements = buffer.nbytes / buffer.dtype.size();
-                        #[cfg(feature = "images")]
-                        if binding.source == ValueSource::ImageTensor {
-                            let layout = config
-                                .contract
-                                .frontend
-                                .image_layout
-                                .ok_or("image tensor has no prepared layout")?;
-                            let (dtype, minimum) = crate::frontend::images::packing::tensor_layout(
-                                layout,
-                                &config.contract.vision,
-                                &binding.tensor,
-                                graph.token_capacity,
-                            )?;
-                            if buffer.dtype != dtype || elements < minimum {
-                                return Err(
-                                    "image tensor type or extent differs from its layout".into()
-                                );
-                            }
-                            if binding.tensor == "vision_pixel_values" && buffer.shape.len() >= 2 {
-                                let expected_width =
-                                    crate::frontend::images::packing::pixel_row_width(
+                        let local_buffer = manifest.buffer(&binding.buffer);
+                        let (buffer_dtype, elements, width) = match local_buffer {
+                            Ok(buffer) => {
+                                let elements = buffer.nbytes / buffer.dtype.size();
+                                #[cfg(feature = "images")]
+                                if binding.source == ValueSource::ImageTensor {
+                                    let layout = config
+                                        .contract
+                                        .frontend
+                                        .image_layout
+                                        .ok_or("image tensor has no prepared layout")?;
+                                    let (dtype, minimum) = crate::frontend::images::packing::tensor_layout(
                                         layout,
                                         &config.contract.vision,
+                                        &binding.tensor,
+                                        graph.token_capacity,
                                     )?;
-                                let row_width = buffer.shape[1..]
-                                    .iter()
-                                    .copied()
-                                    .try_fold(1usize, usize::checked_mul);
-                                if buffer.shape[0] < graph.token_capacity
-                                    || row_width != Some(expected_width)
-                                {
-                                    return Err(
-                                        "vision_pixel_values buffer shape differs from its row layout"
-                                            .into(),
-                                    );
+                                    if buffer.dtype != dtype || elements < minimum {
+                                        return Err(
+                                            "image tensor type or extent differs from its layout".into()
+                                        );
+                                    }
+                                    if binding.tensor == "vision_pixel_values" && buffer.shape.len() >= 2 {
+                                        let expected_width =
+                                            crate::frontend::images::packing::pixel_row_width(
+                                                layout,
+                                                &config.contract.vision,
+                                            )?;
+                                        let row_width = buffer.shape[1..]
+                                            .iter()
+                                            .copied()
+                                            .try_fold(1usize, usize::checked_mul);
+                                        if buffer.shape[0] < graph.token_capacity
+                                            || row_width != Some(expected_width)
+                                        {
+                                            return Err(
+                                                "vision_pixel_values buffer shape differs from its row layout"
+                                                    .into(),
+                                            );
+                                        }
+                                    }
                                 }
+                                let width = match binding.indexing {
+                                    InputIndexing::Scalar => elements,
+                                    _ => buffer.shape.get(1..).unwrap_or(&[]).iter().product(),
+                                };
+                                (buffer.dtype, elements, width)
                             }
-                        }
-                        let width = match binding.indexing {
-                            InputIndexing::Scalar => elements,
-                            _ => buffer.shape.get(1..).unwrap_or(&[]).iter().product(),
+                            #[cfg(feature = "images")]
+                            Err(_)
+                                if graph.kind == GraphKind::Vision
+                                    && binding.source == ValueSource::ImageTensor
+                                    && binding.buffer == "vision_pixel_values" =>
+                            {
+                                let layout = config
+                                    .contract
+                                    .frontend
+                                    .image_layout
+                                    .ok_or("image tensor has no prepared layout")?;
+                                let (dtype, minimum) = crate::frontend::images::packing::tensor_layout(
+                                    layout,
+                                    &config.contract.vision,
+                                    &binding.tensor,
+                                    graph.token_capacity,
+                                )?;
+                                (dtype, minimum, minimum)
+                            }
+                            Err(error) => return Err(error),
                         };
                         let page_view = config
                             .contract
@@ -283,26 +308,26 @@ impl Inputs {
                         if width == 0
                             || width != expected_width
                             || (binding.source == ValueSource::PageTable
-                                && buffer.dtype != Dtype::Int32)
+                                && buffer_dtype != Dtype::Int32)
                             || (matches!(
                                 binding.source,
                                 ValueSource::SamplingSeed
                                     | ValueSource::RequestGeneration
                                     | ValueSource::CopyGeneration
-                            ) && buffer.dtype != Dtype::Int64)
+                            ) && buffer_dtype != Dtype::Int64)
                             || (matches!(
                                 binding.source,
                                 ValueSource::SamplingParameters
                                     | ValueSource::CoreParameter
                                     | ValueSource::AudioTensor
-                            ) && buffer.dtype != Dtype::Float32)
+                            ) && buffer_dtype != Dtype::Float32)
                             || (!matches!(
                                 binding.source,
                                 ValueSource::SamplingParameters
                                     | ValueSource::CoreParameter
                                     | ValueSource::ImageTensor
                                     | ValueSource::AudioTensor
-                            ) && !matches!(buffer.dtype, Dtype::Int32 | Dtype::Int64))
+                            ) && !matches!(buffer_dtype, Dtype::Int32 | Dtype::Int64))
                             || (binding.indexing != InputIndexing::Scalar
                                 && graph
                                     .batch_capacity
@@ -317,12 +342,12 @@ impl Inputs {
                         }
                         Ok(BoundInput {
                             binding: binding.clone(),
-                            dtype: buffer.dtype,
+                            dtype: buffer_dtype,
                             width,
                             elements,
                             page_view,
                             cache_mask: binding.source == GrammarMask
-                                && buffer.dtype == Dtype::Int32
+                                && buffer_dtype == Dtype::Int32
                                 && binding.value_offset == 0
                                 && matches!(binding.indexing, RequestRow | ActiveRow)
                                 && !semantics.state.iter().any(|state|
